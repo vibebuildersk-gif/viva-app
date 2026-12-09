@@ -1,0 +1,142 @@
+.editor-pane {
+  flex: 1;
+  background: #1e1e1e;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  border-right: 1px solid #252525;
+}
+
+.editor-tabs {
+  display: flex;
+  align-items: center;
+  height: 36px;
+  background: #181818;
+  border-bottom: 1px solid #242424;
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.editor-tabs::-webkit-scrollbar {
+  height: 3px;
+}
+
+.editor-tab {
+  height: 36px;
+  padding: 0 10px 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  background: #181818;
+  color: #8c8c8c;
+  font-size: 12.5px;
+  border-right: 1px solid #242424;
+  cursor: pointer;
+  flex-shrink: 0;
+  position: relative;
+  transition: background 0.1s, color 0.1s;
+}
+
+.editor-tab:hover {
+  background: #1f1f1f;
+  color: #cccccc;
+}
+
+.editor-tab.active {
+  background: #1e1e1e;
+  color: #ffffff;
+  border-top: 1px solid #0078d4;
+}
+
+.editor-tab-name {
+  white-space: nowrap;
+}
+
+.editor-tab-close {
+  background: none;
+  color: inherit;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.65;
+  margin-left: 2px;
+  transition: background 0.1s, opacity 0.1s;
+}
+
+.editor-tab-close:hover {
+  background: #323232;
+  opacity: 1;
+}
+
+.editor-breadcrumb {
+  height: 24px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: #777777;
+  background: #1e1e1e;
+  border-bottom: 1px solid #242424;
+  flex-shrink: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.breadcrumb-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.breadcrumb-current {
+  color: #cccccc;
+}
+
+.breadcrumb-sep {
+  color: #555555;
+}
+
+.editor-code-scroll {
+  flex: 1;
+  overflow: auto;
+  background: #1e1e1e;
+  padding: 10px 0;
+  user-select: text;
+}
+
+.editor-code-inner {
+  display: flex;
+  min-width: max-content;
+  font-family: 'Cascadia Code', 'Fira Code', Consolas, 'Courier New', monospace;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.editor-gutter {
+  padding: 0 16px 0 18px;
+  text-align: right;
+  color: #555555;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.gutter-line {
+  height: 20px;
+}
+
+.editor-code-content {
+  margin: 0;
+  padding-right: 28px;
+  color: #d4d4d4;
+  font-family: inherit;
+}
+
+.code-line {
+  height: 20px;
+  white-space: pre;
+}

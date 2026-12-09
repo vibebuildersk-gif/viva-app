@@ -1,0 +1,51 @@
+.activity-bar {
+  width: 48px;
+  background: #141414;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex-shrink: 0;
+  border-right: 1px solid #222222;
+  padding: 6px 0;
+}
+
+.activity-top {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+}
+
+.activity-icon {
+  background: none;
+  color: #7a7a7a;
+  width: 48px;
+  height: 42px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 0.15s;
+  position: relative;
+}
+
+.activity-icon-box {
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s, color 0.15s;
+}
+
+.activity-icon:hover .activity-icon-box {
+  color: #d4d4d4;
+  background: #202020;
+}
+
+.activity-icon.active .activity-icon-box {
+  color: #ffffff;
+  background: #262626;
+  border: 1px solid #353535;
+}

@@ -1,0 +1,164 @@
+const API_BASE = 'http://127.0.0.1:8000'
+
+export async function checkHealth() {
+  const res = await fetch(`${API_BASE}/health`)
+  if (!res.ok) throw new Error(`Health check failed (${res.status})`)
+  return res.json()
+}
+
+export async function startSessionWithFiles(projectName, files) {
+  const res = await fetch(`${API_BASE}/session/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      project_name: projectName,
+      files,
+      re_index: true,
+    }),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || `Failed to start session (${res.status})`)
+  }
+  return res.json()
+}
+
+export async function askStream({ question, collectionName, sessionId, onToken }) {
+  const res = await fetch(`${API_BASE}/ask`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      question,
+      collection_name: collectionName,
+      session_id: sessionId,
+      top_k: 5,
+      stream: true,
+    }),
+  })
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || `Ask failed (${res.status})`)
+  }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let fullText = ''
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    const chunk = decoder.decode(value, { stream: true })
+    fullText += chunk
+    if (onToken) onToken(fullText)
+  }
+
+  return fullText
+}
+
+export async function retrieveSources({ question, collectionName, sessionId, topK = 5 }) {
+  const res = await fetch(`${API_BASE}/retrieve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      question,
+      collection_name: collectionName,
+      session_id: sessionId,
+      top_k: topK,
+      stream: false,
+    }),
+  })
+  if (!res.ok) return []
+  const data = await res.json().catch(() => ({}))
+  return data.chunks || []
+}
+
+export async function cloneRepository(repoUrl) {
+  const res = await fetch(`${API_BASE}/clone`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo_url: repoUrl }),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || `Clone failed (${res.status})`)
+  }
+  return res.json()
+}
+
+export async function startSessionWithPath(projectPath) {
+  const res = await fetch(`${API_BASE}/session/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      project_path: projectPath,
+      re_index: true,
+    }),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || `Failed to start session (${res.status})`)
+  }
+  return res.json()
+}
+
+export async function fetchWorkspaceTree(path) {
+  const res = await fetch(`${API_BASE}/workspace/tree?path=${encodeURIComponent(path)}`)
+  if (!res.ok) throw new Error('Failed to load workspace tree')
+  return res.json()
+}
+
+export async function fetchWorkspaceChildren(path) {
+  const res = await fetch(`${API_BASE}/workspace/children?path=${encodeURIComponent(path)}`)
+  if (!res.ok) throw new Error('Failed to load folder')
+  const data = await res.json()
+  return data.children || []
+}
+
+export async function fetchWorkspaceFile(path) {
+  const res = await fetch(`${API_BASE}/workspace/file?path=${encodeURIComponent(path)}`)
+  if (!res.ok) throw new Error('Failed to read file')
+  const data = await res.json()
+  return data.content ?? ''
+}
+
+export async function getVivaQuestion({ sessionId, collectionName }) {
+  const params = new URLSearchParams()
+  if (sessionId) params.set('session_id', sessionId)
+  if (collectionName) params.set('collection_name', collectionName)
+
+  const res = await fetch(`${API_BASE}/viva/question?${params.toString()}`)
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || `Failed to generate question (${res.status})`)
+  }
+  return res.json()
+}
+
+export async function evaluateVivaAnswer({ questionId, sessionId, studentAnswer }) {
+  const res = await fetch(`${API_BASE}/viva/evaluate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      question_id: questionId,
+      session_id: sessionId,
+      student_answer: studentAnswer,
+    }),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || `Failed to evaluate answer (${res.status})`)
+  }
+  return res.json()
+}
+
+export async function endVivaSession(sessionId) {
+  const res = await fetch(`${API_BASE}/session/${encodeURIComponent(sessionId)}/end`, {
+    method: 'POST',
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || `Failed to end session (${res.status})`)
+  }
+  return res.json()
+}

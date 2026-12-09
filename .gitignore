@@ -1,0 +1,18 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+
+# Local runtime data & secrets
+backend/.env
+backend/chroma_db/
+backend/sessions/
+
+# Temporary scaffold folder
+cUserskhangOneDriveDesktopViva Simulatorantigravity-ide-clone/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
