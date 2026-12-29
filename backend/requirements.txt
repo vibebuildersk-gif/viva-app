@@ -5,3 +5,4 @@ chromadb
 tree-sitter-language-pack
 python-multipart
 python-dotenv
+httpx

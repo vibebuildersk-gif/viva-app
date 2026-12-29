@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 from typing import List, Optional
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -12,8 +12,21 @@ import chromadb
 import ollama
 
 from indexer import CHROMA_PERSIST_DIR, index_project, index_uploaded_files
-from rag import ask_llm, build_prompt, resolve_collection_name, retrieve, stream_llm
-from session import end_session, get_session, list_saved_sessions, record_answer, start_session
+from providers import (
+    ProviderError,
+    get_providers_status,
+    transcribe_audio_with_sarvam,
+)
+from rag import (
+    ask_llm,
+    build_prompt,
+    instant_casual_reply,
+    is_casual_chat,
+    resolve_collection_name,
+    retrieve,
+    stream_llm,
+)
+from session import end_session, get_session, list_saved_sessions, record_answer, start_session, start_viva_exam
 from viva import evaluate_answer, generate_question, reset_viva_history
 
 # Load environment variables
@@ -80,6 +93,16 @@ class EvaluateRequest(BaseModel):
     code_chunk: Optional[str] = None
     file_path: str = ""
     symbol_name: str = ""
+    provider: Optional[str] = None
+
+
+class StartVivaRequest(BaseModel):
+    session_id: Optional[str] = None
+    collection_name: Optional[str] = None
+    project_path: Optional[str] = None
+    difficulty: str = "Medium"
+    num_questions: int = 10
+    provider: Optional[str] = None
 
 
 class StartSessionRequest(BaseModel):
@@ -225,11 +248,25 @@ def retrieve_chunks_endpoint(req: AskRequest):
 def ask_endpoint(req: AskRequest):
     """
     RAG pipeline:
-    1. Retrieve top-K code chunks from ChromaDB using nomic-embed-text
-    2. Build grounded prompt with exact file paths & line numbers
-    3. Stream (or return) answer from Qwen3:8b via Ollama
+    1. If casual greeting/chat, reply naturally without injecting code chunks
+    2. Otherwise retrieve top-K code chunks from ChromaDB using nomic-embed-text
+    3. Build grounded prompt and return/stream answer from Qwen3:8b via Ollama
     """
     try:
+        if is_casual_chat(req.question):
+            reply = instant_casual_reply(req.question)
+            if req.stream:
+                return StreamingResponse(
+                    iter([reply]),
+                    media_type="text/plain; charset=utf-8",
+                )
+            return {
+                "collection_name": req.collection_name or "",
+                "question": req.question,
+                "answer": reply,
+                "sources": [],
+            }
+
         col_name = resolve_collection_name(
             collection_name=req.collection_name,
             session_id=req.session_id,
@@ -240,11 +277,11 @@ def ask_endpoint(req: AskRequest):
 
         if req.stream:
             return StreamingResponse(
-                stream_llm(messages),
+                stream_llm(messages, think=False),
                 media_type="text/plain; charset=utf-8",
             )
 
-        answer = ask_llm(messages)
+        answer = ask_llm(messages, think=False)
         return {
             "collection_name": col_name,
             "question": req.question,
@@ -266,14 +303,77 @@ def ask_endpoint(req: AskRequest):
         raise HTTPException(status_code=500, detail=f"RAG query failed: {str(e)}")
 
 
+@app.get("/providers")
+def list_providers_endpoint(probe: bool = False):
+    """
+    List all AI providers (Ollama, Gemini, OpenAI, DeepSeek) and Sarvam STT,
+    clearly distinguishing configured, available, and unavailable providers.
+    """
+    return get_providers_status(probe=probe)
+
+
+@app.post("/viva/start")
+def viva_start_endpoint(req: StartVivaRequest):
+    """
+    Generate and validate the complete project-oriented viva question set
+    before starting the Viva Mode session.
+    """
+    try:
+        col_name = req.collection_name
+        if not col_name and not req.session_id and req.project_path:
+            col_name = resolve_collection_name(project_path=req.project_path)
+        return start_viva_exam(
+            session_id=req.session_id,
+            collection_name=col_name,
+            project_path=req.project_path,
+            difficulty=req.difficulty,
+            num_questions=req.num_questions,
+            provider_id=req.provider,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to start Viva session: {str(e)}")
+
+
+@app.post("/speech/transcribe")
+async def speech_transcribe_endpoint(
+    file: UploadFile = File(...),
+    language: str = Form("unknown"),
+):
+    """
+    Transcribe spoken student answers using Sarvam AI Speech-to-Text.
+    Supports English (en-IN), Hindi (hi-IN), Kannada (kn-IN), and Auto-detect (unknown).
+    """
+    try:
+        audio_bytes = await file.read()
+        if not audio_bytes:
+            raise HTTPException(status_code=400, detail="Recorded audio is empty.")
+        return transcribe_audio_with_sarvam(
+            audio_bytes=audio_bytes,
+            filename=file.filename or "recording.webm",
+            content_type=file.content_type or "audio/webm",
+            language_code=language,
+        )
+    except ProviderError as e:
+        status = e.status_code or (400 if e.category == "not_configured" else 502)
+        raise HTTPException(status_code=status, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Speech transcription failed: {str(e)}")
+
+
 @app.get("/viva/question")
 def viva_question_endpoint(
     collection_name: Optional[str] = None,
     session_id: Optional[str] = None,
     project_path: Optional[str] = None,
+    difficulty: str = "Medium",
+    provider: Optional[str] = None,
 ):
     """
-    Generate a fresh viva question from an unasked code chunk in ChromaDB using Qwen3:8b.
+    Generate a fresh project-oriented viva question from ChromaDB.
     """
     try:
         col_name = resolve_collection_name(
@@ -281,7 +381,12 @@ def viva_question_endpoint(
             session_id=session_id,
             project_path=project_path,
         )
-        return generate_question(collection_name=col_name, session_id=session_id)
+        return generate_question(
+            collection_name=col_name,
+            session_id=session_id,
+            difficulty=difficulty,
+            provider_id=provider,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -291,8 +396,7 @@ def viva_question_endpoint(
 @app.post("/viva/evaluate")
 def viva_evaluate_endpoint(req: EvaluateRequest):
     """
-    Evaluate the student's answer against the code chunk using Qwen3:8b.
-    Returns score (0-10), verdict, feedback, and ideal_answer.
+    Evaluate the student's answer on Correctness, Understanding, Relevance, and Completeness.
     Also records the result into the active session if session_id is present.
     """
     try:
@@ -304,6 +408,7 @@ def viva_evaluate_endpoint(req: EvaluateRequest):
             session_id=req.session_id,
             file_path=req.file_path,
             symbol_name=req.symbol_name,
+            provider_id=req.provider,
         )
         sid = req.session_id or result.get("session_id")
         if sid:

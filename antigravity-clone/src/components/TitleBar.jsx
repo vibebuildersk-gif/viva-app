@@ -1,19 +1,91 @@
+import { useState, useRef, useEffect } from 'react'
 import { AntigravityMark } from './WelcomePanel'
 import './TitleBar.css'
 
 const menuItems = ['File', 'Edit', 'Selection', 'View', 'Go', 'Run', 'Terminal', 'Help']
 
-export default function TitleBar() {
+export default function TitleBar({
+  hasWorkspace = false,
+  onOpenFolder,
+  onCloneRepo,
+  onCloseFolder,
+}) {
+  const [openMenu, setOpenMenu] = useState(null)
+  const menuRef = useRef(null)
+
+  useEffect(() => {
+    const handleOutside = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) {
+        setOpenMenu(null)
+      }
+    }
+    const handleEsc = (e) => {
+      if (e.key === 'Escape') setOpenMenu(null)
+    }
+    document.addEventListener('mousedown', handleOutside)
+    window.addEventListener('keydown', handleEsc)
+    return () => {
+      document.removeEventListener('mousedown', handleOutside)
+      window.removeEventListener('keydown', handleEsc)
+    }
+  }, [])
+
   return (
     <div className="titlebar">
       {/* Left: logo + menu */}
-      <div className="titlebar-left">
+      <div className="titlebar-left" ref={menuRef}>
         <div className="titlebar-logo">
           <AntigravityMark size={18} />
         </div>
         <nav className="titlebar-menu">
-          {menuItems.map(item => (
-            <button key={item} className="menu-item">{item}</button>
+          {menuItems.map((item) => (
+            <div key={item} className="menu-item-wrap">
+              <button
+                className={`menu-item ${openMenu === item ? 'open' : ''}`}
+                onClick={() => setOpenMenu((prev) => (prev === item ? null : item))}
+                onMouseEnter={() => {
+                  if (openMenu && openMenu !== item) setOpenMenu(item)
+                }}
+              >
+                {item}
+              </button>
+
+              {openMenu === 'File' && item === 'File' && (
+                <div className="titlebar-dropdown">
+                  <button
+                    className="dropdown-item"
+                    onClick={() => {
+                      setOpenMenu(null)
+                      onOpenFolder?.()
+                    }}
+                  >
+                    <span>Open Folder...</span>
+                    <span className="dropdown-shortcut">Ctrl+K Ctrl+O</span>
+                  </button>
+                  <button
+                    className="dropdown-item"
+                    onClick={() => {
+                      setOpenMenu(null)
+                      onCloneRepo?.()
+                    }}
+                  >
+                    <span>Clone Repository...</span>
+                  </button>
+                  <div className="dropdown-divider" />
+                  <button
+                    className={`dropdown-item ${!hasWorkspace ? 'disabled' : ''}`}
+                    disabled={!hasWorkspace}
+                    onClick={() => {
+                      setOpenMenu(null)
+                      onCloseFolder?.()
+                    }}
+                  >
+                    <span>Close Folder</span>
+                    <span className="dropdown-shortcut">Ctrl+K F</span>
+                  </button>
+                </div>
+              )}
+            </div>
           ))}
         </nav>
       </div>

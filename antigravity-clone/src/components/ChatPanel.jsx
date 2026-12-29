@@ -3,12 +3,13 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { AntigravityMark } from './WelcomePanel'
 import {
-  askStream,
+  askOnce,
   checkHealth,
   endVivaSession,
   evaluateVivaAnswer,
-  getVivaQuestion,
-  retrieveSources,
+  fetchProviders,
+  startVivaExam,
+  transcribeSpeech,
 } from '../utils/api'
 import './ChatPanel.css'
 
@@ -26,12 +27,32 @@ const PAID_MODELS = [
   { id: 'gemini-4-neon', name: 'Gemini 4 Neon', badge: 'Paid Pro' },
 ]
 
+const DIFFICULTIES = ['Easy', 'Medium', 'Hard']
+const QUESTION_COUNTS = [10, 20, 30]
+const SPEECH_LANGUAGES = [
+  { code: 'unknown', label: 'Auto-Detect' },
+  { code: 'en-IN', label: 'English' },
+  { code: 'hi-IN', label: 'Hindi' },
+  { code: 'kn-IN', label: 'Kannada' },
+]
+
 function InfoCircleIcon() {
   return (
     <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
       <circle cx="12" cy="12" r="10" />
       <line x1="12" y1="16" x2="12" y2="12" />
       <line x1="12" y1="8" x2="12.01" y2="8" />
+    </svg>
+  )
+}
+
+function MicIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+      <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+      <line x1="12" y1="19" x2="12" y2="23" />
+      <line x1="8" y1="23" x2="16" y2="23" />
     </svg>
   )
 }
@@ -76,11 +97,24 @@ function CollapsibleSources({ sources }) {
   )
 }
 
-const CHAT_STORAGE_KEY = 'viva_chat_messages'
+const CHAT_STORAGE_PREFIX = 'viva_chat_messages__'
+
+const CASUAL_RE =
+  /^\s*(hi+|hey+|hello+|yo+|hola|sup|good\s+(morning|afternoon|evening)|how\s+are\s+you|what'?s\s+up|thanks?|thank\s+you|ok+|okay|cool|nice|who\s+are\s+you|what\s+can\s+you\s+do|help)\s*[!?.]*\s*$/i
+
+function loadProjectMessages(projectKey) {
+  try {
+    const saved = localStorage.getItem(`${CHAT_STORAGE_PREFIX}${projectKey}`)
+    return saved ? JSON.parse(saved) : []
+  } catch {
+    return []
+  }
+}
 
 export default function ChatPanel({
   width,
   onDragStart,
+  projectKey = 'no_project',
   sessionInfo,
   indexingState,
   onSessionReport,
@@ -94,22 +128,34 @@ export default function ChatPanel({
   const [modelMenuOpen, setModelMenuOpen] = useState(false)
   const [statusNotice, setStatusNotice] = useState('')
 
-  // Ask AI messages (persisted in localStorage so reloads don't wipe chats)
-  const [messages, setMessages] = useState(() => {
-    try {
-      const saved = localStorage.getItem(CHAT_STORAGE_KEY)
-      return saved ? JSON.parse(saved) : []
-    } catch {
-      return []
-    }
-  })
+  // Ask AI messages (isolated per project in localStorage)
+  const [messages, setMessages] = useState(() => loadProjectMessages(projectKey))
   const [isGenerating, setIsGenerating] = useState(false)
 
-  // Viva Mode state
-  const [currentQuestion, setCurrentQuestion] = useState(null)
+  // Viva Mode Configuration & Providers
+  const [providersInfo, setProvidersInfo] = useState({ providers: [], speech: null, default_provider: 'ollama' })
+  const [probingProviders, setProbingProviders] = useState(false)
+  const [selectedProvider, setSelectedProvider] = useState('gemini')
+  const [difficulty, setDifficulty] = useState('Medium')
+  const [numQuestions, setNumQuestions] = useState(10)
+
+  // Viva Exam Session State
+  const [vivaExam, setVivaExam] = useState(null) // { session_id, questions, provider_used, model_used, fallback_from, fallback_reason }
+  const [questionIndex, setQuestionIndex] = useState(0)
+  const [vivaAnswer, setVivaAnswer] = useState('')
   const [vivaEvaluation, setVivaEvaluation] = useState(null)
   const [vivaStats, setVivaStats] = useState({ count: 0, totalScore: 0 })
   const [vivaLoading, setVivaLoading] = useState(false)
+  const [vivaError, setVivaError] = useState('')
+
+  // Voice Input State (Sarvam AI STT + Browser Web Speech fallback)
+  const [speechLang, setSpeechLang] = useState('unknown')
+  const [isRecording, setIsRecording] = useState(false)
+  const [isTranscribing, setIsTranscribing] = useState(false)
+  const [voiceStatus, setVoiceStatus] = useState('')
+  const mediaRecorderRef = useRef(null)
+  const audioChunksRef = useRef([])
+  const browserRecRef = useRef(null)
 
   const textareaRef = useRef(null)
   const dropdownRef = useRef(null)
@@ -136,13 +182,43 @@ export default function ChatPanel({
     }
   }, [])
 
+  // Load AI provider status when opening Viva Mode
+  const loadProviders = async (probe = false) => {
+    setProbingProviders(true)
+    try {
+      const info = await fetchProviders(probe)
+      setProvidersInfo(info)
+      const availableIds = (info.providers || []).filter((p) => p.available).map((p) => p.id)
+      if (availableIds.length > 0 && !availableIds.includes(selectedProvider)) {
+        setSelectedProvider(availableIds.includes('gemini') ? 'gemini' : availableIds[0])
+      }
+    } catch {
+      // Backend offline
+    } finally {
+      setProbingProviders(false)
+    }
+  }
+
+  useEffect(() => {
+    if (mode === 'viva') {
+      loadProviders(false)
+    }
+  }, [mode])
+
+  // Switch chat history whenever the active project changes
+  useEffect(() => {
+    setMessages(loadProjectMessages(projectKey))
+    setIsGenerating(false)
+    setMode('ask')
+  }, [projectKey])
+
   useEffect(() => {
     try {
-      localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(messages))
+      localStorage.setItem(`${CHAT_STORAGE_PREFIX}${projectKey}`, JSON.stringify(messages))
     } catch {
       // ignore storage quota errors
     }
-  }, [messages])
+  }, [messages, projectKey])
 
   useEffect(() => {
     if (textareaRef.current) {
@@ -153,7 +229,7 @@ export default function ChatPanel({
 
   useEffect(() => {
     bodyEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, currentQuestion, vivaEvaluation])
+  }, [messages, vivaExam, questionIndex, vivaEvaluation])
 
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -165,134 +241,281 @@ export default function ChatPanel({
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [])
 
-  // Reset viva state when a new project session starts
+  // Reset viva session when switching project
   useEffect(() => {
-    setCurrentQuestion(null)
+    setVivaExam(null)
+    setQuestionIndex(0)
+    setVivaAnswer('')
     setVivaEvaluation(null)
     setVivaStats({ count: 0, totalScore: 0 })
+    setVivaError('')
   }, [sessionInfo?.session_id])
 
   const showNotice = (msg) => {
     setStatusNotice(msg)
-    setTimeout(() => setStatusNotice(''), 2800)
+    setTimeout(() => setStatusNotice(''), 3200)
   }
 
-  const handleFetchNextQuestion = async () => {
-    if (!sessionInfo?.collection_name) {
-      showNotice('Open a project folder first to start Viva Mode.')
-      return
-    }
-    setVivaLoading(true)
-    setVivaEvaluation(null)
-    try {
-      const q = await getVivaQuestion({
-        sessionId: sessionInfo.session_id,
-        collectionName: sessionInfo.collection_name,
-      })
-      setCurrentQuestion(q)
-    } catch (err) {
-      showNotice(err.message)
-    } finally {
-      setVivaLoading(false)
-    }
-  }
-
-  const handleEndViva = async () => {
-    if (!sessionInfo?.session_id) return
-    setVivaLoading(true)
-    try {
-      const ended = await endVivaSession(sessionInfo.session_id)
-      if (onSessionReport) onSessionReport(ended)
-      showNotice('Viva session ended. Report opened.')
-    } catch (err) {
-      showNotice(err.message)
-    } finally {
-      setVivaLoading(false)
-    }
-  }
-
-  const handleSend = async () => {
+  // ── Ask AI Mode Handler (Preserved unchanged) ──
+  const handleSendAskAI = async () => {
     const trimmed = inputValue.trim()
-    if (!trimmed || isGenerating || vivaLoading) return
+    if (!trimmed || isGenerating) return
 
-    if (mode === 'viva') {
-      if (!currentQuestion) {
-        showNotice('Click "Next Question" to generate a viva question first.')
-        return
+    const isCasual = CASUAL_RE.test(trimmed)
+    if (!isCasual && !sessionInfo?.collection_name) {
+      if (indexingState?.loading) {
+        showNotice('Still indexing your project — please wait a few seconds.')
+      } else {
+        showNotice('Open a project folder first so AI can read your code.')
       }
-      setInputValue('')
-      setVivaLoading(true)
-      try {
-        const res = await evaluateVivaAnswer({
-          questionId: currentQuestion.question_id,
-          sessionId: sessionInfo?.session_id,
-          studentAnswer: trimmed,
-        })
-        setVivaEvaluation({ ...res, student_answer: trimmed })
-        setVivaStats((prev) => ({
-          count: prev.count + 1,
-          totalScore: prev.totalScore + (res.score || 0),
-        }))
-      } catch (err) {
-        showNotice(err.message)
-      } finally {
-        setVivaLoading(false)
-      }
-      return
-    }
-
-    // Ask AI streaming RAG mode
-    if (!sessionInfo?.collection_name) {
-      showNotice('Open a project folder first so AI can read your code.')
       return
     }
 
     const userMsg = { id: Date.now(), role: 'user', text: trimmed }
     const botId = Date.now() + 1
-    const botMsg = { id: botId, role: 'assistant', text: '', sources: [] }
+    const botMsg = { id: botId, role: 'assistant', text: '', sources: [], loading: true }
 
     setMessages((prev) => [...prev, userMsg, botMsg])
     setInputValue('')
     setIsGenerating(true)
 
     try {
-      const [sources] = await Promise.all([
-        retrieveSources({
-          question: trimmed,
-          collectionName: sessionInfo.collection_name,
-          sessionId: sessionInfo.session_id,
-          topK: 5,
-        }).catch(() => []),
-        askStream({
-          question: trimmed,
-          collectionName: sessionInfo.collection_name,
-          sessionId: sessionInfo.session_id,
-          onToken: (partial) => {
-            setMessages((prev) =>
-              prev.map((m) => (m.id === botId ? { ...m, text: partial } : m))
-            )
-          },
-        }),
-      ])
+      const data = await askOnce({
+        question: trimmed,
+        collectionName: sessionInfo?.collection_name || null,
+        sessionId: sessionInfo?.session_id || null,
+      })
 
-      if (sources.length > 0) {
-        setMessages((prev) =>
-          prev.map((m) => (m.id === botId ? { ...m, sources } : m))
+      const normalizedSources = (data.sources || []).map((s) => {
+        const [startLine, endLine] = String(s.lines || '1-1').split('-')
+        return {
+          ...s,
+          start_line: startLine,
+          end_line: endLine,
+        }
+      })
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === botId
+            ? { ...m, text: data.answer || '', sources: normalizedSources, loading: false }
+            : m
         )
-      }
+      )
     } catch (err) {
       setMessages((prev) =>
-        prev.map((m) => (m.id === botId ? { ...m, text: `Error: ${err.message}` } : m))
+        prev.map((m) =>
+          m.id === botId ? { ...m, text: `Error: ${err.message}`, loading: false } : m
+        )
       )
     } finally {
       setIsGenerating(false)
     }
   }
 
-  const handleKeyDown = (e) => {
+  const handleKeyDownAskAI = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
-      handleSend()
+      handleSendAskAI()
+    }
+  }
+
+  // ── Viva Mode Handlers ──
+  const handleStartViva = async () => {
+    if (!sessionInfo?.collection_name) {
+      setVivaError('Open or clone a project folder first before starting Viva Mode.')
+      return
+    }
+    setVivaLoading(true)
+    setVivaError('')
+    setVivaEvaluation(null)
+    setVivaAnswer('')
+    setVivaStats({ count: 0, totalScore: 0 })
+    setQuestionIndex(0)
+
+    try {
+      const exam = await startVivaExam({
+        sessionId: sessionInfo.session_id,
+        collectionName: sessionInfo.collection_name,
+        projectPath: sessionInfo.project_path,
+        difficulty,
+        numQuestions,
+        provider: selectedProvider,
+      })
+      setVivaExam(exam)
+      if (exam.fallback_from) {
+        showNotice(`Provider "${exam.fallback_from}" failed; switched to "${exam.provider_used}".`)
+      }
+    } catch (err) {
+      setVivaError(err.message)
+    } finally {
+      setVivaLoading(false)
+    }
+  }
+
+  const currentVivaQuestion = vivaExam?.questions?.[questionIndex] || null
+
+  const handleSubmitVivaAnswer = async () => {
+    const trimmed = vivaAnswer.trim()
+    if (!trimmed || !currentVivaQuestion || vivaLoading) return
+    setVivaLoading(true)
+    setVivaError('')
+    try {
+      const res = await evaluateVivaAnswer({
+        questionId: currentVivaQuestion.question_id,
+        sessionId: vivaExam.session_id,
+        studentAnswer: trimmed,
+        provider: vivaExam.provider_used || selectedProvider,
+      })
+      setVivaEvaluation({ ...res, student_answer: trimmed })
+      setVivaStats((prev) => ({
+        count: prev.count + 1,
+        totalScore: prev.totalScore + (res.score || 0),
+      }))
+    } catch (err) {
+      setVivaError(err.message)
+    } finally {
+      setVivaLoading(false)
+    }
+  }
+
+  const handleNextVivaQuestion = () => {
+    if (!vivaExam) return
+    if (questionIndex + 1 < vivaExam.questions.length) {
+      setQuestionIndex((i) => i + 1)
+      setVivaEvaluation(null)
+      setVivaAnswer('')
+      setVoiceStatus('')
+      setVivaError('')
+    } else {
+      handleEndViva()
+    }
+  }
+
+  const handleEndViva = async () => {
+    const sid = vivaExam?.session_id || sessionInfo?.session_id
+    if (!sid) return
+    setVivaLoading(true)
+    try {
+      const ended = await endVivaSession(sid)
+      setVivaExam(null)
+      setVivaEvaluation(null)
+      setVivaAnswer('')
+      if (onSessionReport) onSessionReport(ended)
+    } catch (err) {
+      setVivaError(err.message)
+    } finally {
+      setVivaLoading(false)
+    }
+  }
+
+  // ── Voice Input (Sarvam AI STT primary + Browser Web Speech fallback) ──
+  const startBrowserSpeechFallback = () => {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
+    if (!SpeechRec) {
+      setVoiceStatus('Voice recognition unavailable in this browser.')
+      return
+    }
+    const rec = new SpeechRec()
+    rec.lang = speechLang === 'unknown' ? 'en-IN' : speechLang
+    rec.interimResults = false
+    rec.continuous = true
+
+    rec.onresult = (event) => {
+      let transcript = ''
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        transcript += event.results[i][0].transcript + ' '
+      }
+      const clean = transcript.trim()
+      if (clean) {
+        setVivaAnswer((prev) => (prev ? `${prev} ${clean}` : clean))
+      }
+    }
+    rec.onerror = (ev) => {
+      setVoiceStatus(`Speech error: ${ev.error}`)
+      setIsRecording(false)
+    }
+    rec.onend = () => {
+      setIsRecording(false)
+    }
+    browserRecRef.current = rec
+    rec.start()
+    setIsRecording(true)
+    setVoiceStatus('Listening (Browser Speech)… click mic to stop')
+  }
+
+  const handleToggleMic = async () => {
+    if (isTranscribing) return
+
+    // Stop recording if already active
+    if (isRecording) {
+      if (browserRecRef.current) {
+        browserRecRef.current.stop()
+        browserRecRef.current = null
+        setIsRecording(false)
+        setVoiceStatus('Transcription ready — edit before submitting.')
+        return
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop()
+      }
+      return
+    }
+
+    setVoiceStatus('')
+    const useSarvam = providersInfo?.speech?.available !== false
+
+    if (useSarvam && navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined') {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+        const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : ''
+        const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream)
+        audioChunksRef.current = []
+
+        recorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) {
+            audioChunksRef.current.push(e.data)
+          }
+        }
+
+        recorder.onstop = async () => {
+          stream.getTracks().forEach((t) => t.stop())
+          setIsRecording(false)
+          const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' })
+          if (blob.size < 200) {
+            setVoiceStatus('Recording too short — try speaking clearly.')
+            return
+          }
+          setIsTranscribing(true)
+          setVoiceStatus('Transcribing with Sarvam AI…')
+          try {
+            const res = await transcribeSpeech({ audioBlob: blob, language: speechLang })
+            if (res.transcript) {
+              setVivaAnswer((prev) => (prev ? `${prev} ${res.transcript}` : res.transcript))
+              setVoiceStatus(`Transcribed (${res.language_code}) — edit if needed, then click Submit.`)
+            } else {
+              setVoiceStatus('No speech detected. Try speaking closer to the microphone.')
+            }
+          } catch (err) {
+            setVoiceStatus(`Sarvam STT error: ${err.message}`)
+          } finally {
+            setIsTranscribing(false)
+          }
+        }
+
+        mediaRecorderRef.current = recorder
+        recorder.start()
+        setIsRecording(true)
+        setVoiceStatus('Recording… click mic to stop and transcribe.')
+      } catch (err) {
+        if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+          setVoiceStatus('Microphone permission denied. Allow mic access in browser settings.')
+        } else {
+          startBrowserSpeechFallback()
+        }
+      }
+    } else {
+      startBrowserSpeechFallback()
     }
   }
 
@@ -316,7 +539,7 @@ export default function ChatPanel({
               className={`backend-dot ${backendStatus.online ? 'online' : 'offline'}`}
               title={
                 backendStatus.online
-                  ? `Connected to ${backendStatus.llm}`
+                  ? `Backend online (${backendStatus.llm})`
                   : 'Backend offline (run uvicorn on port 8000)'
               }
             />
@@ -334,10 +557,14 @@ export default function ChatPanel({
             className="chat-tool-icon plus-icon"
             title="New conversation"
             onClick={() => {
-              setMessages([])
-              localStorage.removeItem(CHAT_STORAGE_KEY)
-              setCurrentQuestion(null)
-              setVivaEvaluation(null)
+              if (mode === 'ask') {
+                setMessages([])
+                localStorage.removeItem(`${CHAT_STORAGE_PREFIX}${projectKey}`)
+              } else {
+                setVivaExam(null)
+                setVivaEvaluation(null)
+                setVivaAnswer('')
+              }
             }}
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
@@ -348,103 +575,299 @@ export default function ChatPanel({
         </div>
       </div>
 
-      {/* Mode & Indexing Status Bar */}
-      {(indexingState.loading || sessionInfo || indexingState.error) && (
-        <div className="chat-status-strip">
-          {indexingState.loading ? (
-            <span className="index-badge loading">Indexing project with Tree-sitter…</span>
-          ) : indexingState.error ? (
-            <span className="index-badge error">{indexingState.error}</span>
-          ) : sessionInfo ? (
-            <div className="session-controls-row">
-              <div className="mode-tabs">
-                <button
-                  type="button"
-                  className={`mode-tab ${mode === 'ask' ? 'active' : ''}`}
-                  onClick={() => setMode('ask')}
-                >
-                  Ask AI
-                </button>
-                <button
-                  type="button"
-                  className={`mode-tab ${mode === 'viva' ? 'active' : ''}`}
-                  onClick={() => {
-                    setMode('viva')
-                    if (!currentQuestion && !vivaLoading) handleFetchNextQuestion()
-                  }}
-                >
-                  Viva Mode
-                </button>
-              </div>
+      {/* Mode & Indexing Status Strip */}
+      <div className="chat-status-strip">
+        {indexingState.loading ? (
+          <span className="index-badge loading">Indexing project with Tree-sitter…</span>
+        ) : indexingState.error ? (
+          <span className="index-badge error">{indexingState.error}</span>
+        ) : (
+          <div className="session-controls-row">
+            <div className="mode-tabs">
+              <button
+                type="button"
+                className={`mode-tab ${mode === 'ask' ? 'active' : ''}`}
+                onClick={() => setMode('ask')}
+              >
+                Ask AI
+              </button>
+              <button
+                type="button"
+                className={`mode-tab ${mode === 'viva' ? 'active' : ''}`}
+                onClick={() => setMode('viva')}
+              >
+                Viva Mode
+              </button>
+            </div>
+            {sessionInfo && (
               <span className="index-meta">
                 {sessionInfo.index_summary?.total_files ?? 0}f · {sessionInfo.index_summary?.chunks_indexed ?? 0}c
               </span>
-            </div>
-          ) : null}
-        </div>
-      )}
+            )}
+          </div>
+        )}
+      </div>
 
-      {/* Main body */}
-      {mode === 'viva' && sessionInfo ? (
-        /* ── Viva Mode Body ── */
+      {/* ── Main Panel Body ── */}
+      {mode === 'viva' ? (
         <div className="chat-body chat-body-scroll">
-          <div className="viva-container">
-            <div className="viva-score-bar">
-              <span>Score: <strong>{avgScore}/10</strong> ({vivaStats.count} answered)</span>
+          {!sessionInfo ? (
+            <div className="viva-empty-state">
+              <AntigravityMark size={56} className="chat-bg-logo" />
+              <p className="viva-empty-title">No Project Indexed</p>
+              <p className="viva-empty-sub">
+                Open or clone a project folder first so Viva Mode can analyze your features, tech stack, and architecture.
+              </p>
+            </div>
+          ) : !vivaExam ? (
+            /* ── Viva Configuration Screen ── */
+            <div className="viva-config-screen">
+              <div className="viva-config-header">
+                <h3 className="viva-config-title">Configure Project Viva</h3>
+                <p className="viva-config-sub">
+                  Questions focus on your project&apos;s features, workflows, design choices, and architecture.
+                </p>
+              </div>
+
+              {/* AI Provider Selector */}
+              <div className="config-group">
+                <div className="config-label-row">
+                  <label className="config-label">AI Examiner Provider</label>
+                  <button
+                    type="button"
+                    className="probe-btn"
+                    onClick={() => loadProviders(true)}
+                    disabled={probingProviders}
+                  >
+                    {probingProviders ? 'Checking…' : 'Check Status'}
+                  </button>
+                </div>
+
+                <div className="provider-list">
+                  {(providersInfo.providers || []).map((p) => {
+                    const isSelected = selectedProvider === p.id
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`provider-card ${isSelected ? 'selected' : ''} ${!p.available ? 'unavailable' : ''}`}
+                        onClick={() => setSelectedProvider(p.id)}
+                        title={p.reason}
+                      >
+                        <div className="provider-card-top">
+                          <span className="provider-name">{p.name}</span>
+                          <span className={`provider-badge ${p.status}`}>
+                            {p.status === 'available'
+                              ? 'Ready'
+                              : p.status === 'configured'
+                              ? 'Configured'
+                              : p.status === 'rate_limited'
+                              ? 'No Credits'
+                              : p.status === 'not_configured'
+                              ? 'Not Set'
+                              : 'Offline'}
+                          </span>
+                        </div>
+                        <span className="provider-reason">{p.reason}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* Difficulty Selector */}
+              <div className="config-group">
+                <label className="config-label">Difficulty</label>
+                <div className="pill-group">
+                  {DIFFICULTIES.map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      className={`config-pill ${difficulty === d ? 'active' : ''}`}
+                      onClick={() => setDifficulty(d)}
+                    >
+                      {d}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Number of Questions */}
+              <div className="config-group">
+                <label className="config-label">Number of Questions</label>
+                <div className="pill-group">
+                  {QUESTION_COUNTS.map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      className={`config-pill ${numQuestions === cnt ? 'active' : ''}`}
+                      onClick={() => setNumQuestions(cnt)}
+                    >
+                      {cnt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="viva-dist-hint">
+                Distribution: 50% Features · 30% Implementation · 10% Tech · 10% Architecture
+              </div>
+
+              {vivaError && <div className="viva-error-banner">{vivaError}</div>}
+
               <button
                 type="button"
-                className="viva-end-btn"
-                onClick={handleEndViva}
+                className="start-viva-btn"
+                onClick={handleStartViva}
                 disabled={vivaLoading}
               >
-                End Viva
+                {vivaLoading
+                  ? `Generating ${numQuestions} project questions…`
+                  : 'Start Viva'}
               </button>
             </div>
-
-            {vivaLoading && !currentQuestion ? (
-              <div className="viva-loading-box">Generating viva question from your code…</div>
-            ) : currentQuestion ? (
-              <div className="viva-question-card">
-                <div className="viva-q-badge">
-                  {currentQuestion.chunk?.file_path} · {currentQuestion.chunk?.name}
-                </div>
-                <p className="viva-q-text">{currentQuestion.question}</p>
-              </div>
-            ) : (
-              <button type="button" className="viva-start-btn" onClick={handleFetchNextQuestion}>
-                Generate First Question
-              </button>
-            )}
-
-            {vivaEvaluation && (
-              <div className="viva-eval-card">
-                <div className="viva-eval-head">
-                  <span className="viva-eval-score">{vivaEvaluation.score}/10</span>
-                  <span className={`viva-eval-verdict ${vivaEvaluation.score >= 7 ? 'good' : vivaEvaluation.score >= 4 ? 'mid' : 'low'}`}>
-                    {vivaEvaluation.verdict}
+          ) : (
+            /* ── Active Viva Session Interface ── */
+            <div className="viva-container">
+              <div className="viva-score-bar">
+                <div className="viva-progress-info">
+                  <span className="viva-q-counter">
+                    Q {questionIndex + 1} / {vivaExam.questions.length}
+                  </span>
+                  <span className="viva-live-score">
+                    Score: <strong>{avgScore}/10</strong>
                   </span>
                 </div>
-                <p className="viva-eval-feedback">{vivaEvaluation.feedback}</p>
-                {vivaEvaluation.ideal_answer && (
-                  <p className="viva-eval-ideal">
-                    <strong>Ideal:</strong> {vivaEvaluation.ideal_answer}
-                  </p>
-                )}
                 <button
                   type="button"
-                  className="viva-next-btn"
-                  onClick={handleFetchNextQuestion}
+                  className="viva-end-btn"
+                  onClick={handleEndViva}
                   disabled={vivaLoading}
                 >
-                  {vivaLoading ? 'Loading…' : 'Next Question →'}
+                  End Viva
                 </button>
               </div>
-            )}
-            <div ref={bodyEndRef} />
-          </div>
+
+              <div className="viva-meta-strip">
+                <span className="viva-tag">{vivaExam.difficulty}</span>
+                {currentVivaQuestion?.category && (
+                  <span className="viva-tag cat">{currentVivaQuestion.category}</span>
+                )}
+                <span className="viva-provider-tag" title={vivaExam.model_used}>
+                  {vivaExam.provider_used}
+                </span>
+              </div>
+
+              {currentVivaQuestion && (
+                <div className="viva-question-card">
+                  <div className="viva-q-badge">
+                    {currentVivaQuestion.topic}
+                    {currentVivaQuestion.reference_files?.length > 0 && (
+                      <span className="viva-q-refs">
+                        {' · '}
+                        {currentVivaQuestion.reference_files.slice(0, 2).join(', ')}
+                      </span>
+                    )}
+                  </div>
+                  <p className="viva-q-text">{currentVivaQuestion.question}</p>
+                </div>
+              )}
+
+              {/* Answer Input + Voice Recording */}
+              <div className="viva-answer-box">
+                <textarea
+                  className="viva-answer-textarea"
+                  placeholder="Type your answer or click the microphone to speak (English / Hindi / Kannada)…"
+                  value={vivaAnswer}
+                  onChange={(e) => setVivaAnswer(e.target.value)}
+                  rows={4}
+                  disabled={vivaLoading || isTranscribing}
+                />
+
+                <div className="viva-voice-bar">
+                  <select
+                    className="speech-lang-select"
+                    value={speechLang}
+                    onChange={(e) => setSpeechLang(e.target.value)}
+                    disabled={isRecording || isTranscribing}
+                    title="Speech recognition language (Sarvam AI)"
+                  >
+                    {SPEECH_LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    className={`mic-btn ${isRecording ? 'recording' : ''}`}
+                    onClick={handleToggleMic}
+                    disabled={isTranscribing || vivaLoading}
+                    title={isRecording ? 'Stop recording' : 'Record answer with microphone'}
+                  >
+                    <MicIcon />
+                    <span>{isRecording ? 'Stop' : isTranscribing ? 'Transcribing…' : 'Speak'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="viva-submit-btn"
+                    onClick={handleSubmitVivaAnswer}
+                    disabled={!vivaAnswer.trim() || vivaLoading || isRecording || isTranscribing}
+                  >
+                    {vivaLoading ? 'Grading…' : 'Submit Answer'}
+                  </button>
+                </div>
+
+                {voiceStatus && <div className="voice-status-text">{voiceStatus}</div>}
+              </div>
+
+              {vivaError && <div className="viva-error-banner">{vivaError}</div>}
+
+              {vivaEvaluation && (
+                <div className="viva-eval-card">
+                  <div className="viva-eval-head">
+                    <span className="viva-eval-score">{vivaEvaluation.score}/10</span>
+                    <span className={`viva-eval-verdict ${vivaEvaluation.score >= 7 ? 'good' : vivaEvaluation.score >= 4 ? 'mid' : 'low'}`}>
+                      {vivaEvaluation.verdict}
+                    </span>
+                  </div>
+
+                  {vivaEvaluation.criteria && (
+                    <div className="viva-criteria-grid">
+                      <div className="crit-chip">Correctness: <strong>{vivaEvaluation.criteria.correctness}</strong></div>
+                      <div className="crit-chip">Understanding: <strong>{vivaEvaluation.criteria.understanding}</strong></div>
+                      <div className="crit-chip">Relevance: <strong>{vivaEvaluation.criteria.relevance}</strong></div>
+                      <div className="crit-chip">Completeness: <strong>{vivaEvaluation.criteria.completeness}</strong></div>
+                    </div>
+                  )}
+
+                  <p className="viva-eval-feedback">{vivaEvaluation.feedback}</p>
+                  {vivaEvaluation.ideal_answer && (
+                    <p className="viva-eval-ideal">
+                      <strong>Key Points:</strong> {vivaEvaluation.ideal_answer}
+                    </p>
+                  )}
+
+                  <button
+                    type="button"
+                    className="viva-next-btn"
+                    onClick={handleNextVivaQuestion}
+                    disabled={vivaLoading}
+                  >
+                    {questionIndex + 1 < vivaExam.questions.length
+                      ? 'Next Question →'
+                      : 'Finish & View Report →'}
+                  </button>
+                </div>
+              )}
+              <div ref={bodyEndRef} />
+            </div>
+          )}
         </div>
       ) : (
-        /* ── Ask AI Body ── */
+        /* ── Ask AI Body (Preserved completely) ── */
         <div className={`chat-body ${messages.length > 0 ? 'chat-body-scroll' : ''}`}>
           {messages.length === 0 ? (
             <div className="chat-welcome-logged">
@@ -466,13 +889,16 @@ export default function ChatPanel({
                   ) : (
                     <>
                       <div className="md-body">
-                        {msg.text ? (
-                          <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.text}</ReactMarkdown>
+                        {msg.loading ? (
+                          <span className="thinking-indicator">
+                            <span className="thinking-spinner" />
+                            <span>Thinking…</span>
+                          </span>
                         ) : (
-                          <span className="thinking-dots">{isGenerating ? 'Thinking…' : ''}</span>
+                          <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.text}</ReactMarkdown>
                         )}
                       </div>
-                      <CollapsibleSources sources={msg.sources} />
+                      {!msg.loading && <CollapsibleSources sources={msg.sources} />}
                     </>
                   )}
                 </div>
@@ -483,8 +909,9 @@ export default function ChatPanel({
         </div>
       )}
 
-      {/* Input area — Image 1 exact style */}
-      <div className="chat-input-area">
+      {/* Ask AI Bottom Input Box — Image 1 exact style (shown in Ask AI mode) */}
+      {mode === 'ask' && (
+        <div className="chat-input-area">
           {statusNotice && <div className="model-toast">{statusNotice}</div>}
 
           <div className={`chat-input-box ${inputFocused ? 'focused' : ''}`} ref={dropdownRef}>
@@ -597,16 +1024,12 @@ export default function ChatPanel({
             <textarea
               ref={textareaRef}
               className="chat-textarea"
-              placeholder={
-                mode === 'viva'
-                  ? 'Type your viva answer here…'
-                  : 'Ask anything, @ to mention, / for actions'
-              }
+              placeholder="Ask anything, @ to mention, / for actions"
               value={inputValue}
               onChange={(e) => setInputValue(e.target.value)}
               onFocus={() => setInputFocused(true)}
               onBlur={() => setInputFocused(false)}
-              onKeyDown={handleKeyDown}
+              onKeyDown={handleKeyDownAskAI}
               rows={1}
             />
 
@@ -632,9 +1055,9 @@ export default function ChatPanel({
               </div>
 
               <button
-                className={`circle-send-btn ${inputValue.trim() && !isGenerating && !vivaLoading ? 'active' : ''}`}
-                onClick={handleSend}
-                disabled={!inputValue.trim() || isGenerating || vivaLoading}
+                className={`circle-send-btn ${inputValue.trim() && !isGenerating ? 'active' : ''}`}
+                onClick={handleSendAskAI}
+                disabled={!inputValue.trim() || isGenerating}
                 title="Send"
                 type="button"
               >
@@ -646,6 +1069,7 @@ export default function ChatPanel({
             </div>
           </div>
         </div>
+      )}
     </div>
   )
 }

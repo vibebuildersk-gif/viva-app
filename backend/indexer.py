@@ -58,6 +58,10 @@ EXT_TO_LANG = {
     ".html": "html",
     ".htm": "html",
     ".json": "json",
+    ".md": "markdown",
+    ".txt": "text",
+    ".yml": "yaml",
+    ".yaml": "yaml",
 }
 
 MAX_FILE_BYTES = 512 * 1024  # 512 KB
@@ -153,11 +157,44 @@ def _split_large_text(
     return chunks
 
 
+def _chunk_markdown_doc(file_path: str, source_text: str, language: str) -> List[Dict[str, Any]]:
+    """Split Markdown/text documentation by headings into semantic doc chunks."""
+    lines = source_text.splitlines()
+    sections: List[Dict[str, Any]] = []
+    cur_heading = Path(file_path).name
+    cur_lines: List[str] = []
+    cur_start = 1
+
+    for idx, line in enumerate(lines, start=1):
+        if re.match(r"^\s{0,3}#{1,3}\s+\S+", line) and cur_lines:
+            body = "\n".join(cur_lines).strip()
+            if body:
+                sections.extend(
+                    _split_large_text(body, file_path, language, "doc", cur_heading, cur_start)
+                )
+            cur_heading = line.lstrip("#").strip()[:80]
+            cur_lines = [line]
+            cur_start = idx
+        else:
+            cur_lines.append(line)
+
+    if cur_lines:
+        body = "\n".join(cur_lines).strip()
+        if body:
+            sections.extend(
+                _split_large_text(body, file_path, language, "doc", cur_heading, cur_start)
+            )
+    return sections
+
+
 def parse_file_with_treesitter(file_path: str, source_text: str, language: str) -> List[Dict[str, Any]]:
     """
     Parse source code with Tree-sitter and extract structured chunks:
-    classes, functions/methods, imports, and fallback module chunks.
+    classes, functions/methods, imports, documentation sections, and module chunks.
     """
+    if language in ("markdown", "text"):
+        return _chunk_markdown_doc(file_path, source_text, language)
+
     source_bytes = source_text.encode("utf-8", errors="replace")
     chunks: List[Dict[str, Any]] = []
     import_nodes: List[Any] = []

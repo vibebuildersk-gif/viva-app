@@ -5,16 +5,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import ollama
 from dotenv import load_dotenv
 
 from indexer import index_project, index_uploaded_files
-from viva import reset_viva_history
+from providers import generate_completion
+from viva import generate_viva_question_set, reset_viva_history
 
 load_dotenv()
 
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-LLM_MODEL = os.getenv("LLM_MODEL", "qwen3:8b")
 SESSIONS_DIR = Path(__file__).parent / "sessions"
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -31,16 +29,21 @@ def _compute_stats(qa_list: List[Dict[str, Any]]) -> Dict[str, Any]:
     if total == 0:
         return {
             "total_questions": 0,
+            "correct_answers": 0,
             "average_score": 0.0,
             "strong_topics": [],
             "weak_topics": [],
         }
 
     avg = round(sum(item["score"] for item in qa_list) / total, 2)
-    strong = []
-    weak = []
+    correct_count = sum(1 for item in qa_list if item["score"] >= 7 or item.get("verdict") == "Correct")
+
+    strong: List[str] = []
+    weak: List[str] = []
     for item in qa_list:
-        label = f"{item.get('file_path', 'unknown')} ({item.get('symbol_name', 'symbol')})"
+        topic = item.get("topic") or item.get("symbol_name") or item.get("file_path") or "Project Concept"
+        cat = item.get("category")
+        label = f"{topic} ({cat})" if cat else topic
         if item["score"] >= 7:
             if label not in strong:
                 strong.append(label)
@@ -50,6 +53,7 @@ def _compute_stats(qa_list: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     return {
         "total_questions": total,
+        "correct_answers": correct_count,
         "average_score": avg,
         "strong_topics": strong,
         "weak_topics": weak,
@@ -98,6 +102,8 @@ def start_session(
             "languages": index_result["languages"],
             "time_taken_sec": index_result["time_taken_sec"],
         },
+        "viva_config": None,
+        "viva_questions": [],
         "qa_history": [],
         "average_score": 0.0,
         "report": None,
@@ -105,6 +111,78 @@ def start_session(
 
     _SESSIONS[session_id] = session_data
     return session_data
+
+
+def start_viva_exam(
+    session_id: Optional[str] = None,
+    collection_name: Optional[str] = None,
+    project_path: Optional[str] = None,
+    difficulty: str = "Medium",
+    num_questions: int = 10,
+    provider_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Generate and validate the full batch of project-oriented viva questions
+    and attach the exam config + questions to the existing session.
+    """
+    if session_id and session_id in _SESSIONS:
+        session = _SESSIONS[session_id]
+        col_name = collection_name or session["collection_name"]
+    else:
+        sid = session_id or str(uuid.uuid4())[:12]
+        if not collection_name:
+            raise ValueError("Provide `session_id` or `collection_name` to start Viva Mode.")
+        col_name = collection_name
+        session = {
+            "session_id": sid,
+            "status": "active",
+            "project_path": project_path or collection_name,
+            "collection_name": col_name,
+            "started_at": _now_iso(),
+            "ended_at": None,
+            "index_summary": None,
+            "viva_config": None,
+            "viva_questions": [],
+            "qa_history": [],
+            "average_score": 0.0,
+            "report": None,
+        }
+        _SESSIONS[sid] = session
+        session_id = sid
+
+    # Reset previous viva attempt Q&A while preserving the indexed workspace
+    session["qa_history"] = []
+    session["average_score"] = 0.0
+    session["report"] = None
+    session["status"] = "active"
+    session["ended_at"] = None
+
+    exam = generate_viva_question_set(
+        collection_name=col_name,
+        num_questions=num_questions,
+        difficulty=difficulty,
+        provider_id=provider_id,
+        session_id=session_id,
+    )
+
+    session["viva_config"] = {
+        "difficulty": exam["difficulty"],
+        "requested_questions": exam["requested_questions"],
+        "total_questions": exam["total_questions"],
+        "distribution": exam["distribution"],
+        "provider_used": exam["provider_used"],
+        "model_used": exam["model_used"],
+        "fallback_from": exam.get("fallback_from"),
+        "fallback_reason": exam.get("fallback_reason"),
+    }
+    session["viva_questions"] = exam["questions"]
+
+    return {
+        "session_id": session_id,
+        "collection_name": col_name,
+        **session["viva_config"],
+        "questions": exam["questions"],
+    }
 
 
 def get_session(session_id: str) -> Dict[str, Any]:
@@ -128,13 +206,18 @@ def record_answer(session_id: str, evaluation: Dict[str, Any], student_answer: s
     entry = {
         "question_id": evaluation.get("question_id"),
         "question": evaluation.get("question", ""),
+        "category": evaluation.get("category", "features"),
+        "topic": evaluation.get("topic") or evaluation.get("symbol_name", "Project Concept"),
+        "difficulty": evaluation.get("difficulty", "Medium"),
         "file_path": evaluation.get("file_path", ""),
         "symbol_name": evaluation.get("symbol_name", ""),
         "student_answer": student_answer,
         "score": evaluation.get("score", 0),
         "verdict": evaluation.get("verdict", ""),
+        "criteria": evaluation.get("criteria", {}),
         "feedback": evaluation.get("feedback", ""),
         "ideal_answer": evaluation.get("ideal_answer", ""),
+        "provider_used": evaluation.get("provider_used", ""),
         "answered_at": _now_iso(),
     }
     session["qa_history"].append(entry)
@@ -143,59 +226,97 @@ def record_answer(session_id: str, evaluation: Dict[str, Any], student_answer: s
     return session
 
 
-def _generate_recommendation(qa_history: List[Dict[str, Any]], stats: Dict[str, Any]) -> str:
-    """Use Qwen3:8b to write a concise overall recommendation for the viva report."""
+def _generate_summary_and_suggestions(
+    qa_history: List[Dict[str, Any]],
+    stats: Dict[str, Any],
+    provider_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Generate a structured performance summary and concrete improvement suggestions."""
     if not qa_history:
-        return "No questions were answered during this session. Complete at least one question to receive personalized feedback."
+        return {
+            "recommendation": "No questions were answered during this session. Answer at least one question to receive personalized feedback.",
+            "suggestions": [
+                "Answer questions in Viva Mode to assess your project understanding.",
+                "Review your README, architecture, and feature workflows before starting a re-viva.",
+            ],
+        }
 
     summary_lines = [
-        f"- {q['file_path']} ({q['symbol_name']}): {q['score']}/10 ({q['verdict']})"
+        f"- {q.get('topic', 'Topic')} [{q.get('category', 'feature')}]: {q['score']}/10 ({q['verdict']})"
         for q in qa_history
     ]
     prompt = (
-        f"A student completed a code viva with an average score of {stats['average_score']}/10 "
-        f"across {stats['total_questions']} questions.\n"
+        f"A student completed a project viva with {stats['correct_answers']} correct answers out of "
+        f"{stats['total_questions']} questions (average score {stats['average_score']}/10).\n"
         f"Results:\n" + "\n".join(summary_lines) + "\n\n"
-        "Write a concise 2-3 sentence overall recommendation highlighting strengths and what to study next."
+        "Return a JSON object with exact keys:\n"
+        '  "recommendation": concise 2-3 sentence overall performance summary,\n'
+        '  "suggestions": array of 3-4 short actionable improvement suggestions tailored to the weak topics.'
     )
 
     try:
-        client = ollama.Client(host=OLLAMA_BASE_URL)
-        resp = client.chat(
-            model=LLM_MODEL,
+        res = generate_completion(
             messages=[
-                {"role": "system", "content": "You are a helpful technical viva examiner writing a brief final report."},
+                {"role": "system", "content": "You are a helpful college external viva examiner writing a final evaluation report."},
                 {"role": "user", "content": prompt},
             ],
-            stream=False,
+            provider_id=provider_id,
+            json_mode=True,
+            max_tokens=400,
+            temperature=0.3,
+            allow_fallback=True,
         )
-        msg = resp.get("message") if isinstance(resp, dict) else getattr(resp, "message", None)
-        text = (msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")).strip()
-        if text:
-            return text
+        parsed = json.loads(res["text"])
+        rec = str(parsed.get("recommendation", "")).strip()
+        sugs = parsed.get("suggestions", [])
+        if isinstance(sugs, list) and sugs:
+            return {
+                "recommendation": rec or "Session evaluation complete.",
+                "suggestions": [str(s).strip() for s in sugs[:5] if str(s).strip()],
+            }
     except Exception:
         pass
 
-    if stats["average_score"] >= 7:
-        return "Strong understanding of the codebase. Review any edge cases in lower-scoring modules."
-    return "Focus on explaining the purpose and data flow of core functions and state helpers in your project."
+    fallback_sugs = []
+    if stats["weak_topics"]:
+        fallback_sugs.append(f"Review the design and end-to-end flow of: {', '.join(stats['weak_topics'][:3])}.")
+    fallback_sugs.append("Practice explaining why each frontend and backend technology was chosen for your project.")
+    fallback_sugs.append("Be prepared to walk through user workflows and system architecture clearly in your own words.")
+
+    rec = (
+        "Strong grasp of your project's features, design choices, and architecture."
+        if stats["average_score"] >= 7
+        else "Good foundation, with room to strengthen your explanations of system architecture and feature workflows."
+    )
+    return {"recommendation": rec, "suggestions": fallback_sugs}
 
 
-def end_session(session_id: str) -> Dict[str, Any]:
+def end_session(session_id: str, provider_id: Optional[str] = None) -> Dict[str, Any]:
     """
-    Finalize a viva session, generate the summary report,
+    Finalize a viva session, generate the detailed performance report,
     and persist the full session JSON to backend/sessions/<session_id>.json.
     """
     session = get_session(session_id)
-    stats = _compute_stats(session.get("qa_history", []))
-    recommendation = _generate_recommendation(session.get("qa_history", []), stats)
+    qa_history = session.get("qa_history", [])
+    stats = _compute_stats(qa_history)
+
+    viva_cfg = session.get("viva_config") or {}
+    preferred_provider = provider_id or viva_cfg.get("provider_used")
+    ai_summary = _generate_summary_and_suggestions(qa_history, stats, provider_id=preferred_provider)
+
+    configured_total = viva_cfg.get("total_questions") or stats["total_questions"]
 
     report = {
-        "total_questions": stats["total_questions"],
+        "total_questions": configured_total,
+        "answered_questions": stats["total_questions"],
+        "correct_answers": stats["correct_answers"],
         "average_score": stats["average_score"],
+        "difficulty": viva_cfg.get("difficulty", "Medium"),
+        "provider_used": viva_cfg.get("provider_used", ""),
         "strong_topics": stats["strong_topics"],
         "weak_topics": stats["weak_topics"],
-        "recommendation": recommendation,
+        "suggestions": ai_summary["suggestions"],
+        "recommendation": ai_summary["recommendation"],
     }
 
     session["status"] = "ended"

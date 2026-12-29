@@ -56,6 +56,25 @@ export async function askStream({ question, collectionName, sessionId, onToken }
   return fullText
 }
 
+export async function askOnce({ question, collectionName, sessionId }) {
+  const res = await fetch(`${API_BASE}/ask`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      question,
+      collection_name: collectionName,
+      session_id: sessionId,
+      top_k: 3,
+      stream: false,
+    }),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || `Ask failed (${res.status})`)
+  }
+  return res.json()
+}
+
 export async function retrieveSources({ question, collectionName, sessionId, topK = 5 }) {
   const res = await fetch(`${API_BASE}/retrieve`, {
     method: 'POST',
@@ -122,10 +141,61 @@ export async function fetchWorkspaceFile(path) {
   return data.content ?? ''
 }
 
-export async function getVivaQuestion({ sessionId, collectionName }) {
+export async function fetchProviders(probe = false) {
+  const res = await fetch(`${API_BASE}/providers?probe=${probe ? 'true' : 'false'}`)
+  if (!res.ok) throw new Error(`Failed to fetch providers (${res.status})`)
+  return res.json()
+}
+
+export async function startVivaExam({
+  sessionId,
+  collectionName,
+  projectPath,
+  difficulty = 'Medium',
+  numQuestions = 10,
+  provider,
+}) {
+  const res = await fetch(`${API_BASE}/viva/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      session_id: sessionId || null,
+      collection_name: collectionName || null,
+      project_path: projectPath || null,
+      difficulty,
+      num_questions: numQuestions,
+      provider: provider || null,
+    }),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || `Failed to start Viva (${res.status})`)
+  }
+  return res.json()
+}
+
+export async function transcribeSpeech({ audioBlob, language = 'unknown' }) {
+  const formData = new FormData()
+  formData.append('file', audioBlob, 'viva_answer.webm')
+  formData.append('language', language)
+
+  const res = await fetch(`${API_BASE}/speech/transcribe`, {
+    method: 'POST',
+    body: formData,
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || `Speech transcription failed (${res.status})`)
+  }
+  return res.json()
+}
+
+export async function getVivaQuestion({ sessionId, collectionName, difficulty, provider }) {
   const params = new URLSearchParams()
   if (sessionId) params.set('session_id', sessionId)
   if (collectionName) params.set('collection_name', collectionName)
+  if (difficulty) params.set('difficulty', difficulty)
+  if (provider) params.set('provider', provider)
 
   const res = await fetch(`${API_BASE}/viva/question?${params.toString()}`)
   if (!res.ok) {
@@ -135,7 +205,7 @@ export async function getVivaQuestion({ sessionId, collectionName }) {
   return res.json()
 }
 
-export async function evaluateVivaAnswer({ questionId, sessionId, studentAnswer }) {
+export async function evaluateVivaAnswer({ questionId, sessionId, studentAnswer, provider }) {
   const res = await fetch(`${API_BASE}/viva/evaluate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -143,6 +213,7 @@ export async function evaluateVivaAnswer({ questionId, sessionId, studentAnswer 
       question_id: questionId,
       session_id: sessionId,
       student_answer: studentAnswer,
+      provider: provider || null,
     }),
   })
   if (!res.ok) {

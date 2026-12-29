@@ -178,6 +178,7 @@ const INDEX_ALLOWED_EXTS = new Set([
   'py', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx',
   'java', 'c', 'h', 'cpp', 'hpp', 'cc',
   'css', 'html', 'htm', 'json',
+  'md', 'txt', 'yml', 'yaml',
 ])
 
 /**

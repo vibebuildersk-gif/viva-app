@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from 'react'
+import { useState, useCallback, useRef, useEffect } from 'react'
 import TitleBar from './components/TitleBar'
 import ActivityBar from './components/ActivityBar'
 import ExplorerSidebar from './components/ExplorerSidebar'
@@ -32,6 +32,8 @@ const MIN_SIDEBAR_WIDTH = 180
 const MAX_SIDEBAR_WIDTH = 480
 const DEFAULT_SIDEBAR_WIDTH = 240
 
+const WORKSPACE_STORAGE_KEY = 'viva_active_workspace_v1'
+
 function attachChildrenToNode(node, targetId, children) {
   if (node.id === targetId) {
     return { ...node, children, loaded: true }
@@ -45,18 +47,53 @@ function attachChildrenToNode(node, targetId, children) {
   }
 }
 
+/**
+ * Strip non-serializable File/Handle objects for localStorage persistence,
+ * keeping tree structure and cached text for small files.
+ */
+function serializeTree(node, fileCache) {
+  const base = {
+    id: node.id,
+    name: node.name,
+    path: node.path,
+    kind: node.kind,
+    loaded: !!node.loaded,
+    isBackendNode: !!node.isBackendNode,
+  }
+  if (node.kind === 'file' && fileCache && fileCache[node.path] !== undefined) {
+    base.cachedContent = fileCache[node.path]
+  }
+  if (node.kind === 'directory' && Array.isArray(node.children)) {
+    base.children = node.children.map((c) => serializeTree(c, fileCache))
+  } else if (node.kind === 'directory') {
+    base.children = null
+  }
+  return base
+}
+
+function loadSavedWorkspace() {
+  try {
+    const raw = localStorage.getItem(WORKSPACE_STORAGE_KEY)
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
+}
+
 export default function App() {
+  const saved = useRef(loadSavedWorkspace())
+
   const [chatWidth, setChatWidth] = useState(DEFAULT_CHAT_WIDTH)
   const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH)
   const [activeView, setActiveView] = useState('explorer')
-  const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [sidebarOpen, setSidebarOpen] = useState(() => !!saved.current?.workspaceTree)
 
-  const [workspaceTree, setWorkspaceTree] = useState(null)
-  const [expandedMap, setExpandedMap] = useState({})
+  const [workspaceTree, setWorkspaceTree] = useState(() => saved.current?.workspaceTree || null)
+  const [expandedMap, setExpandedMap] = useState(() => saved.current?.expandedMap || {})
   const [openTabs, setOpenTabs] = useState([])
   const [activeTabId, setActiveTabId] = useState(null)
 
-  const [sessionInfo, setSessionInfo] = useState(null)
+  const [sessionInfo, setSessionInfo] = useState(() => saved.current?.sessionInfo || null)
   const [indexingState, setIndexingState] = useState({ loading: false, error: '' })
   const [vivaReport, setVivaReport] = useState(null)
 
@@ -64,9 +101,72 @@ export default function App() {
   const [cloneModalOpen, setCloneModalOpen] = useState(false)
   const [isCloning, setIsCloning] = useState(false)
   const [cloneError, setCloneError] = useState('')
-  const [clonedPrompt, setClonedPrompt] = useState(null) // { repo_name, cloned_path }
+  const [clonedPrompt, setClonedPrompt] = useState(null)
 
   const folderInputRef = useRef(null)
+  const fileCacheRef = useRef(saved.current?.fileCache || {})
+  const recoveryAttemptedRef = useRef(false)
+
+  // Persist open workspace so refreshes/HMR never close the opened folder
+  useEffect(() => {
+    try {
+      if (!workspaceTree) {
+        localStorage.removeItem(WORKSPACE_STORAGE_KEY)
+        return
+      }
+      const payload = {
+        workspaceTree: serializeTree(workspaceTree, fileCacheRef.current),
+        expandedMap,
+        sessionInfo,
+      }
+      localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(payload))
+    } catch {
+      // Ignore quota errors on very large trees
+    }
+  }, [workspaceTree, expandedMap, sessionInfo])
+
+  // If workspaceTree was restored from localStorage without an active sessionInfo,
+  // automatically re-index it once in the background so Ask AI / Viva Mode work immediately.
+  useEffect(() => {
+    if (!workspaceTree || sessionInfo || indexingState.loading || recoveryAttemptedRef.current) return
+    recoveryAttemptedRef.current = true
+
+    let cancelled = false
+    const recoverSession = async () => {
+      setIndexingState({ loading: true, error: '' })
+      try {
+        let session = null
+        if (workspaceTree.isBackendNode) {
+          session = await startSessionWithPath(workspaceTree.path)
+        } else {
+          const prefix = `${workspaceTree.name}/`
+          const cachedEntries = Object.entries(fileCacheRef.current || {})
+          if (cachedEntries.length > 0) {
+            const files = cachedEntries.map(([fullPath, content]) => ({
+              path: fullPath.startsWith(prefix) ? fullPath.slice(prefix.length) : fullPath,
+              content,
+            }))
+            session = await startSessionWithFiles(workspaceTree.name, files)
+          }
+        }
+        if (!cancelled && session) {
+          setSessionInfo(session)
+        }
+        if (!cancelled) {
+          setIndexingState({ loading: false, error: '' })
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setIndexingState({ loading: false, error: `Indexing failed: ${err.message}` })
+        }
+      }
+    }
+
+    recoverSession()
+    return () => {
+      cancelled = true
+    }
+  }, [workspaceTree, sessionInfo, indexingState.loading])
 
   const handleChatDragStart = useCallback(
     (e) => {
@@ -118,6 +218,13 @@ export default function App() {
         setIndexingState({ loading: false, error: 'No supported source files found.' })
         return
       }
+      // Cache source file contents so file viewer still works after reload
+      const nextCache = {}
+      for (const f of files) {
+        nextCache[`${root.name}/${f.path}`] = f.content
+      }
+      fileCacheRef.current = nextCache
+
       const session = await startSessionWithFiles(root.name, files)
       setSessionInfo(session)
       setIndexingState({ loading: false, error: '' })
@@ -196,6 +303,7 @@ export default function App() {
 
     try {
       const tree = await fetchWorkspaceTree(targetPath)
+      fileCacheRef.current = {}
       setWorkspaceTree(tree)
       setExpandedMap({ [tree.id]: true })
       setActiveView('explorer')
@@ -242,9 +350,19 @@ export default function App() {
         setActiveTabId(existing.id)
         return
       }
-      const content = node.isBackendNode
-        ? await fetchWorkspaceFile(node.path)
-        : await readFileContent(node)
+
+      let content = ''
+      if (node.isBackendNode) {
+        content = await fetchWorkspaceFile(node.path)
+      } else if (node.handle || node.fileObj) {
+        content = await readFileContent(node)
+      } else if (node.cachedContent !== undefined) {
+        content = node.cachedContent
+      } else if (fileCacheRef.current[node.path] !== undefined) {
+        content = fileCacheRef.current[node.path]
+      } else {
+        content = '// Re-open folder to read uncached file contents after page reload.'
+      }
 
       const newTab = {
         id: node.id,
@@ -298,7 +416,11 @@ export default function App() {
     setSessionInfo(null)
     setIndexingState({ loading: false, error: '' })
     setVivaReport(null)
+    fileCacheRef.current = {}
+    localStorage.removeItem(WORKSPACE_STORAGE_KEY)
   }, [])
+
+  const activeProjectKey = workspaceTree?.id || 'no_project'
 
   return (
     <div className="app-shell">
@@ -348,7 +470,15 @@ export default function App() {
         </div>
       )}
 
-      <TitleBar />
+      <TitleBar
+        hasWorkspace={!!workspaceTree}
+        onOpenFolder={handleOpenFolder}
+        onCloneRepo={() => {
+          setCloneError('')
+          setCloneModalOpen(true)
+        }}
+        onCloseFolder={handleCloseFolder}
+      />
       <div className="main-area">
         <ActivityBar
           activeView={activeView}
@@ -400,6 +530,7 @@ export default function App() {
           <ChatPanel
             width={chatWidth}
             onDragStart={handleChatDragStart}
+            projectKey={activeProjectKey}
             sessionInfo={sessionInfo}
             indexingState={indexingState}
             onSessionReport={(ended) => setVivaReport(ended)}
