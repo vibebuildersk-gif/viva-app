@@ -7,9 +7,13 @@ from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 
+from evaluation import CRITERION_KEYS
 from indexer import index_project, index_uploaded_files
 from providers import generate_completion
-from viva import generate_viva_question_set, reset_viva_history
+from viva import generate_reviva_question_set, generate_viva_question_set, reset_viva_history
+
+EFFICIENCY_THRESHOLD = 70.0
+PASSING_QUESTION_SCORE = 7.0
 
 load_dotenv()
 
@@ -24,6 +28,96 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _entry_score(item: Dict[str, Any]) -> float:
+    if "overallScore" in item and isinstance(item["overallScore"], (int, float)):
+        return float(item["overallScore"])
+    return float(item.get("score", 0))
+
+
+def _extract_weak_concepts(
+    qa_history: List[Dict[str, Any]],
+    viva_questions: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Collect weak concepts from:
+    1. Answered questions scoring below PASSING_QUESTION_SCORE (< 7.0 / 70%)
+    2. Unanswered/skipped questions from the configured viva question set
+    Grouped by topic so Re-Viva targets each weak concept without repeating questions.
+    """
+    grouped: Dict[str, Dict[str, Any]] = {}
+    answered_ids = {q.get("question_id") for q in qa_history if q.get("question_id")}
+    answered_texts = {str(q.get("question", "")).strip().lower() for q in qa_history if q.get("question")}
+
+    def _add_weak(
+        *,
+        topic: str,
+        category: str,
+        question_text: str,
+        score: float,
+        missing_concepts: List[str],
+        mistakes: List[str],
+        reference_files: List[str],
+    ) -> None:
+        clean_topic = (topic or "Project Concept").strip()
+        key = clean_topic.lower()
+        if key not in grouped:
+            grouped[key] = {
+                "topic": clean_topic,
+                "category": category or "features",
+                "score": round(score, 2),
+                "previous_questions": [],
+                "missing_concepts": [],
+                "mistakes": [],
+                "reference_files": [],
+            }
+        bucket = grouped[key]
+        bucket["score"] = min(bucket["score"], round(score, 2))
+        q_clean = question_text.strip()
+        if q_clean and q_clean not in bucket["previous_questions"]:
+            bucket["previous_questions"].append(q_clean)
+        for mc in missing_concepts:
+            if mc and mc not in bucket["missing_concepts"]:
+                bucket["missing_concepts"].append(mc)
+        for mk in mistakes:
+            if mk and mk not in bucket["mistakes"]:
+                bucket["mistakes"].append(mk)
+        for rf in reference_files:
+            if rf and rf not in bucket["reference_files"]:
+                bucket["reference_files"].append(rf)
+
+    for item in qa_history:
+        score = _entry_score(item)
+        if score < PASSING_QUESTION_SCORE:
+            topic = item.get("topic") or item.get("symbol_name") or item.get("file_path") or "Project Concept"
+            refs = [r.strip() for r in str(item.get("file_path", "")).split(",") if r.strip()]
+            _add_weak(
+                topic=topic,
+                category=item.get("category", "features"),
+                question_text=str(item.get("question", "")),
+                score=score,
+                missing_concepts=list(item.get("missingConcepts") or []),
+                mistakes=list(item.get("mistakes") or []),
+                reference_files=refs,
+            )
+
+    for q in viva_questions or []:
+        qid = q.get("question_id")
+        qtext = str(q.get("question", "")).strip()
+        if (qid and qid in answered_ids) or (qtext.lower() in answered_texts):
+            continue
+        _add_weak(
+            topic=q.get("topic") or "Project Concept",
+            category=q.get("category", "features"),
+            question_text=qtext,
+            score=0.0,
+            missing_concepts=[],
+            mistakes=["Question was not answered during the viva."],
+            reference_files=list(q.get("reference_files") or []),
+        )
+
+    return list(grouped.values())
+
+
 def _compute_stats(qa_list: List[Dict[str, Any]]) -> Dict[str, Any]:
     total = len(qa_list)
     if total == 0:
@@ -35,8 +129,10 @@ def _compute_stats(qa_list: List[Dict[str, Any]]) -> Dict[str, Any]:
             "weak_topics": [],
         }
 
-    avg = round(sum(item["score"] for item in qa_list) / total, 2)
-    correct_count = sum(1 for item in qa_list if item["score"] >= 7 or item.get("verdict") == "Correct")
+    avg = round(sum(_entry_score(item) for item in qa_list) / total, 2)
+    correct_count = sum(
+        1 for item in qa_list if _entry_score(item) >= PASSING_QUESTION_SCORE or item.get("verdict") == "Correct"
+    )
 
     strong: List[str] = []
     weak: List[str] = []
@@ -44,7 +140,7 @@ def _compute_stats(qa_list: List[Dict[str, Any]]) -> Dict[str, Any]:
         topic = item.get("topic") or item.get("symbol_name") or item.get("file_path") or "Project Concept"
         cat = item.get("category")
         label = f"{topic} ({cat})" if cat else topic
-        if item["score"] >= 7:
+        if _entry_score(item) >= 7:
             if label not in strong:
                 strong.append(label)
         else:
@@ -212,7 +308,7 @@ def record_answer(session_id: str, evaluation: Dict[str, Any], student_answer: s
         "file_path": evaluation.get("file_path", ""),
         "symbol_name": evaluation.get("symbol_name", ""),
         "student_answer": student_answer,
-        "score": evaluation.get("score", 0),
+        "score": evaluation.get("score", evaluation.get("overallScore", 0)),
         "verdict": evaluation.get("verdict", ""),
         "criteria": evaluation.get("criteria", {}),
         "feedback": evaluation.get("feedback", ""),
@@ -220,6 +316,18 @@ def record_answer(session_id: str, evaluation: Dict[str, Any], student_answer: s
         "provider_used": evaluation.get("provider_used", ""),
         "answered_at": _now_iso(),
     }
+    for key in (
+        "overallScore",
+        "criteria",
+        "strengths",
+        "mistakes",
+        "missingConcepts",
+        "improvementSuggestions",
+        "scoreLevel",
+        "difficulty",
+    ):
+        if key in evaluation:
+            entry[key] = evaluation[key]
     session["qa_history"].append(entry)
     stats = _compute_stats(session["qa_history"])
     session["average_score"] = stats["average_score"]
@@ -291,6 +399,311 @@ def _generate_summary_and_suggestions(
     return {"recommendation": rec, "suggestions": fallback_sugs}
 
 
+def _compute_criterion_averages(qa_history: List[Dict[str, Any]]) -> Dict[str, float]:
+    """Compute mean 0-10 score per Phase 2 rubric criterion across evaluated answers."""
+    sums: Dict[str, float] = {k: 0.0 for k in CRITERION_KEYS}
+    counts: Dict[str, int] = {k: 0 for k in CRITERION_KEYS}
+    for item in qa_history:
+        crit = item.get("criteria")
+        if not isinstance(crit, dict):
+            continue
+        for k in CRITERION_KEYS:
+            val = crit.get(k)
+            if isinstance(val, dict) and isinstance(val.get("score"), (int, float)):
+                sums[k] += float(val["score"])
+                counts[k] += 1
+    return {
+        k: round(sums[k] / counts[k], 2)
+        for k in CRITERION_KEYS
+        if counts[k] > 0
+    }
+
+
+def _compute_performance_grade(efficiency_percent: float) -> str:
+    if efficiency_percent >= 85.0:
+        return "Distinction / Excellent"
+    if efficiency_percent >= 70.0:
+        return "Proficient / Good"
+    if efficiency_percent >= 50.0:
+        return "Developing / Needs Improvement"
+    return "Needs Intensive Reassessment"
+
+
+def _build_strengths_analysis(qa_history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Aggregate strong answers (>= 7.0) with concrete evidence for the formal report."""
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for item in qa_history:
+        score = _entry_score(item)
+        if score < PASSING_QUESTION_SCORE:
+            continue
+        topic = (item.get("topic") or item.get("symbol_name") or item.get("file_path") or "Project Concept").strip()
+        key = topic.lower()
+        strengths_list = [str(s).strip() for s in (item.get("strengths") or []) if str(s).strip()]
+        evidence = "; ".join(strengths_list[:2]) if strengths_list else str(item.get("feedback", "")).strip()
+        refs = [r.strip() for r in str(item.get("file_path", "")).split(",") if r.strip()]
+
+        if key not in grouped:
+            grouped[key] = {
+                "topic": topic,
+                "category": item.get("category", "features"),
+                "score": round(score, 2),
+                "evidence": evidence or "Demonstrated accurate understanding of this concept.",
+                "reference_files": refs,
+            }
+        else:
+            grouped[key]["score"] = max(grouped[key]["score"], round(score, 2))
+            if evidence and evidence not in grouped[key]["evidence"]:
+                grouped[key]["evidence"] = f"{grouped[key]['evidence']} | {evidence}"
+    return list(grouped.values())
+
+
+def _build_weaknesses_with_remediation(
+    weak_concepts_detail: List[Dict[str, Any]],
+    qa_history: List[Dict[str, Any]],
+    provider_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Build structured weakness analysis paired directly with actionable 'how_to_overcome'
+    guidance and a targeted practice prompt below each weakness.
+    """
+    if not weak_concepts_detail:
+        return []
+
+    # Collect per-topic improvement suggestions already generated during grading
+    topic_suggestions: Dict[str, List[str]] = {}
+    for item in qa_history:
+        topic = (item.get("topic") or item.get("symbol_name") or item.get("file_path") or "").strip().lower()
+        if not topic:
+            continue
+        bucket = topic_suggestions.setdefault(topic, [])
+        for sug in item.get("improvementSuggestions") or []:
+            text = str(sug).strip()
+            if text and text not in bucket:
+                bucket.append(text)
+
+    ai_remediation: Dict[str, Dict[str, Any]] = {}
+    try:
+        weak_summary = [
+            {
+                "topic": wc["topic"],
+                "score": wc["score"],
+                "previous_questions": wc.get("previous_questions", [])[:2],
+                "missing_concepts": wc.get("missing_concepts", [])[:4],
+                "mistakes": wc.get("mistakes", [])[:3],
+                "reference_files": wc.get("reference_files", [])[:3],
+            }
+            for wc in weak_concepts_detail[:8]
+        ]
+        prompt = (
+            "Generate formal weakness analysis and specific remediation steps for each weak viva concept below.\n"
+            f"Weak concepts:\n{json.dumps(weak_summary, indent=2)}\n\n"
+            "Return valid JSON with a single key `weaknesses` (array matching each `topic`), where each item has:\n"
+            '  "topic": exact topic string,\n'
+            '  "weakness_analysis": 1-2 sentence formal diagnosis of the gap or misconception,\n'
+            '  "how_to_overcome": array of 2-3 specific, practical steps to master this concept in their project,\n'
+            '  "practice_focus": 1 concrete self-check question from a fresh angle.'
+        )
+        res = generate_completion(
+            messages=[
+                {"role": "system", "content": "You are a senior technical viva mentor writing a formal diagnostic report."},
+                {"role": "user", "content": prompt},
+            ],
+            provider_id=provider_id,
+            json_mode=True,
+            max_tokens=900,
+            temperature=0.3,
+            allow_fallback=True,
+        )
+        parsed = json.loads(res["text"])
+        for row in parsed.get("weaknesses", []) if isinstance(parsed, dict) else []:
+            if isinstance(row, dict) and row.get("topic"):
+                ai_remediation[str(row["topic"]).strip().lower()] = row
+    except Exception:
+        pass
+
+    results: List[Dict[str, Any]] = []
+    for wc in weak_concepts_detail:
+        topic = wc["topic"]
+        key = topic.lower()
+        ai_item = ai_remediation.get(key, {})
+        missing = list(wc.get("missing_concepts") or [])
+        mistakes = list(wc.get("mistakes") or [])
+        refs = list(wc.get("reference_files") or [])
+
+        analysis = str(ai_item.get("weakness_analysis", "")).strip()
+        if not analysis:
+            if mistakes:
+                analysis = f"Scored {wc['score']}/10 on {topic}; key gaps included: {'; '.join(mistakes[:2])}."
+            elif missing:
+                analysis = f"Scored {wc['score']}/10 on {topic}; explanation missed: {', '.join(missing[:3])}."
+            else:
+                analysis = f"Scored {wc['score']}/10 on {topic}; needs deeper explanation of design rationale and workflow."
+
+        overcome = [
+            str(s).strip()
+            for s in (ai_item.get("how_to_overcome") or [])
+            if isinstance(s, str) and str(s).strip()
+        ]
+        if not overcome:
+            overcome.extend(topic_suggestions.get(key, [])[:2])
+            if missing:
+                overcome.append(f"Study and articulate these missing concepts for {topic}: {', '.join(missing[:3])}.")
+            if refs:
+                overcome.append(f"Walk through the implementation in {', '.join(refs[:2])} and explain how it connects to the rest of the app.")
+            if not overcome:
+                overcome.append(f"Practice explaining the purpose, key features, and alternatives/trade-offs of {topic} in your own words.")
+
+        practice = str(ai_item.get("practice_focus", "")).strip()
+        if not practice:
+            practice = f"Explain the core features of {topic}, why it fits your project, and how it differs from alternatives."
+
+        results.append({
+            "topic": topic,
+            "category": wc.get("category", "features"),
+            "score": wc["score"],
+            "weakness_analysis": analysis,
+            "missing_concepts": missing,
+            "mistakes": mistakes,
+            "how_to_overcome": overcome[:4],
+            "practice_focus": practice,
+            "reference_files": refs,
+        })
+    return results
+
+
+def _load_saved_sessions_raw(project_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Load saved session JSON payloads sorted chronologically (oldest -> newest)."""
+    records: List[Dict[str, Any]] = []
+    norm_filter = os.path.normcase(os.path.normpath(project_path)) if project_path else None
+
+    for fpath in SESSIONS_DIR.glob("*.json"):
+        try:
+            data = json.loads(fpath.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if norm_filter:
+            rec_path = data.get("project_path") or ""
+            if os.path.normcase(os.path.normpath(rec_path)) != norm_filter:
+                continue
+        records.append(data)
+
+    records.sort(key=lambda d: str(d.get("ended_at") or d.get("started_at") or ""))
+    return records
+
+
+def get_performance_history(project_path: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Aggregate cross-session viva scores, efficiency trends, 5-criterion skill averages,
+    mastered concepts, and recurring weaknesses for continuous Performance Tracking.
+    """
+    records = _load_saved_sessions_raw(project_path=project_path)
+    if not records:
+        return {
+            "project_path": project_path,
+            "total_sessions": 0,
+            "latest_score": 0.0,
+            "best_score": 0.0,
+            "average_score_overall": 0.0,
+            "latest_efficiency": 0.0,
+            "best_efficiency": 0.0,
+            "score_delta": 0.0,
+            "efficiency_delta": 0.0,
+            "score_trend": "none",
+            "criterion_averages": {},
+            "recurring_weaknesses": [],
+            "mastered_concepts": [],
+            "sessions": [],
+        }
+
+    timeline: List[Dict[str, Any]] = []
+    all_qa: List[Dict[str, Any]] = []
+    weak_history: Dict[str, int] = {}
+    mastered_set: List[str] = []
+    seen_weak_topics: set = set()
+
+    for data in records:
+        rep = data.get("report") or {}
+        qa = data.get("qa_history") or []
+        all_qa.extend(qa)
+
+        avg_score = float(rep.get("average_score", data.get("average_score", 0.0)) or 0.0)
+        eff = float(rep.get("efficiency_percent", round((avg_score / 10.0) * 100.0, 1)) or 0.0)
+        weak_detail = rep.get("weak_concepts_detail") or []
+        viva_cfg = data.get("viva_config") or {}
+
+        # Track concepts that were previously weak and later scored >= 7.0
+        for item in qa:
+            t = (item.get("topic") or item.get("symbol_name") or "").strip()
+            if not t:
+                continue
+            if _entry_score(item) >= PASSING_QUESTION_SCORE and t.lower() in seen_weak_topics:
+                if t not in mastered_set:
+                    mastered_set.append(t)
+
+        for wc in weak_detail:
+            t = str(wc.get("topic", "")).strip()
+            if t:
+                seen_weak_topics.add(t.lower())
+                weak_history[t] = weak_history.get(t, 0) + 1
+
+        timeline.append({
+            "session_id": data.get("session_id"),
+            "parent_session_id": data.get("parent_session_id") or viva_cfg.get("parent_session_id"),
+            "mode": data.get("mode") or viva_cfg.get("mode") or "viva",
+            "project_path": data.get("project_path"),
+            "started_at": data.get("started_at"),
+            "ended_at": data.get("ended_at"),
+            "average_score": round(avg_score, 2),
+            "efficiency_percent": round(eff, 1),
+            "total_questions": rep.get("total_questions", len(qa)),
+            "answered_questions": rep.get("answered_questions", len(qa)),
+            "correct_answers": rep.get("correct_answers", 0),
+            "difficulty": rep.get("difficulty", viva_cfg.get("difficulty", "Medium")),
+            "weak_count": len(weak_detail),
+            "re_viva_required": bool(rep.get("re_viva_required", False)),
+        })
+
+    scores = [s["average_score"] for s in timeline]
+    effs = [s["efficiency_percent"] for s in timeline]
+    latest_score = scores[-1]
+    latest_eff = effs[-1]
+    score_delta = round(latest_score - scores[-2], 2) if len(scores) >= 2 else 0.0
+    eff_delta = round(latest_eff - effs[-2], 1) if len(effs) >= 2 else 0.0
+
+    if len(scores) < 2:
+        trend = "baseline"
+    elif score_delta >= 0.3 or eff_delta >= 3.0:
+        trend = "improving"
+    elif score_delta <= -0.3 or eff_delta <= -3.0:
+        trend = "declining"
+    else:
+        trend = "stable"
+
+    mastered_lower = {m.lower() for m in mastered_set}
+    recurring = [
+        {"topic": t, "occurrences": count}
+        for t, count in sorted(weak_history.items(), key=lambda kv: kv[1], reverse=True)
+        if t.lower() not in mastered_lower
+    ]
+
+    return {
+        "project_path": project_path,
+        "total_sessions": len(timeline),
+        "latest_score": latest_score,
+        "best_score": max(scores),
+        "average_score_overall": round(sum(scores) / len(scores), 2),
+        "latest_efficiency": latest_eff,
+        "best_efficiency": max(effs),
+        "score_delta": score_delta,
+        "efficiency_delta": eff_delta,
+        "score_trend": trend,
+        "criterion_averages": _compute_criterion_averages(all_qa),
+        "recurring_weaknesses": recurring[:8],
+        "mastered_concepts": mastered_set,
+        "sessions": timeline,
+    }
+
+
 def end_session(session_id: str, provider_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Finalize a viva session, generate the detailed performance report,
@@ -305,14 +718,89 @@ def end_session(session_id: str, provider_id: Optional[str] = None) -> Dict[str,
     ai_summary = _generate_summary_and_suggestions(qa_history, stats, provider_id=preferred_provider)
 
     configured_total = viva_cfg.get("total_questions") or stats["total_questions"]
+    denominator = max(int(configured_total or 0), stats["total_questions"], 1)
+    total_points = sum(_entry_score(item) for item in qa_history)
+    efficiency_percent = round((total_points / (denominator * 10.0)) * 100.0, 1) if (configured_total or stats["total_questions"]) else 0.0
+    passed_ratio = round((stats["correct_answers"] / denominator) * 100.0, 1) if (configured_total or stats["total_questions"]) else 0.0
+
+    weak_concepts_detail = _extract_weak_concepts(qa_history, session.get("viva_questions"))
+    re_viva_required = bool(weak_concepts_detail) and (
+        efficiency_percent < EFFICIENCY_THRESHOLD or passed_ratio < EFFICIENCY_THRESHOLD
+    )
+    if re_viva_required:
+        re_viva_reason = (
+            f"Efficiency is {efficiency_percent}% ({stats['correct_answers']}/{denominator} questions passed, "
+            f"below the {int(EFFICIENCY_THRESHOLD)}% threshold). A targeted Re-Viva is required for {len(weak_concepts_detail)} weak concept(s)."
+        )
+    elif weak_concepts_detail:
+        re_viva_reason = (
+            f"Passed with {efficiency_percent}% efficiency, with {len(weak_concepts_detail)} optional concept(s) available for practice."
+        )
+    else:
+        re_viva_reason = "All concepts met the 70% mastery threshold. No Re-Viva needed."
+
+    # Formal strengths, weaknesses + "how to overcome", criterion averages, and progress comparison
+    criterion_averages = _compute_criterion_averages(qa_history)
+    performance_grade = _compute_performance_grade(efficiency_percent)
+    strengths_analysis = _build_strengths_analysis(qa_history)
+    weaknesses_analysis = _build_weaknesses_with_remediation(
+        weak_concepts_detail,
+        qa_history,
+        provider_id=preferred_provider,
+    )
+
+    prior_history = get_performance_history(project_path=session.get("project_path"))
+    parent_sid = session.get("parent_session_id") or viva_cfg.get("parent_session_id")
+    prev_session = None
+    if parent_sid:
+        prev_session = next((s for s in prior_history["sessions"] if s["session_id"] == parent_sid), None)
+    if prev_session is None and prior_history["sessions"]:
+        candidates = [s for s in prior_history["sessions"] if s["session_id"] != session_id]
+        prev_session = candidates[-1] if candidates else None
+
+    newly_mastered: List[str] = []
+    if prev_session:
+        try:
+            prev_full = get_session(prev_session["session_id"])
+            prev_weak = {
+                str(w.get("topic", "")).strip().lower()
+                for w in (prev_full.get("report") or {}).get("weak_concepts_detail", [])
+                if w.get("topic")
+            }
+            for s_item in strengths_analysis:
+                if s_item["topic"].lower() in prev_weak:
+                    newly_mastered.append(s_item["topic"])
+        except Exception:
+            pass
+
+    progress_comparison = {
+        "total_sessions_completed": prior_history["total_sessions"] + 1,
+        "previous_session_id": prev_session["session_id"] if prev_session else None,
+        "previous_score": prev_session["average_score"] if prev_session else None,
+        "score_delta": round(stats["average_score"] - prev_session["average_score"], 2) if prev_session else None,
+        "previous_efficiency": prev_session["efficiency_percent"] if prev_session else None,
+        "efficiency_delta": round(efficiency_percent - prev_session["efficiency_percent"], 1) if prev_session else None,
+        "newly_mastered_concepts": newly_mastered,
+    }
 
     report = {
         "total_questions": configured_total,
         "answered_questions": stats["total_questions"],
         "correct_answers": stats["correct_answers"],
         "average_score": stats["average_score"],
+        "efficiency_percent": efficiency_percent,
+        "passed_ratio": passed_ratio,
+        "performance_grade": performance_grade,
+        "criterion_averages": criterion_averages,
+        "re_viva_required": re_viva_required,
+        "re_viva_reason": re_viva_reason,
+        "weak_concepts_detail": weak_concepts_detail,
+        "strengths_analysis": strengths_analysis,
+        "weaknesses_analysis": weaknesses_analysis,
+        "progress_comparison": progress_comparison,
         "difficulty": viva_cfg.get("difficulty", "Medium"),
         "provider_used": viva_cfg.get("provider_used", ""),
+        "mode": session.get("mode") or viva_cfg.get("mode") or "viva",
         "strong_topics": stats["strong_topics"],
         "weak_topics": stats["weak_topics"],
         "suggestions": ai_summary["suggestions"],
@@ -330,6 +818,81 @@ def end_session(session_id: str, provider_id: Optional[str] = None) -> Dict[str,
 
     reset_viva_history(session_id)
     return session
+
+
+def start_reviva_exam(
+    source_session_id: str,
+    difficulty: Optional[str] = None,
+    provider_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Start a targeted Re-Viva session based on weak/unanswered concepts from a completed session.
+    Generates fresh questions from different angles for only those weak concepts.
+    """
+    source = get_session(source_session_id)
+    source_report = source.get("report") or {}
+    weak_concepts = source_report.get("weak_concepts_detail")
+    if weak_concepts is None:
+        weak_concepts = _extract_weak_concepts(
+            source.get("qa_history", []),
+            source.get("viva_questions", []),
+        )
+
+    if not weak_concepts:
+        raise ValueError("No weak concepts found in this session—no Re-Viva is needed.")
+
+    col_name = source.get("collection_name")
+    if not col_name:
+        raise ValueError("Source session has no indexed project collection.")
+
+    target_diff = difficulty or source_report.get("difficulty") or (source.get("viva_config") or {}).get("difficulty") or "Medium"
+    preferred_provider = provider_id or (source.get("viva_config") or {}).get("provider_used")
+
+    reviva_session_id = str(uuid.uuid4())[:12]
+    exam = generate_reviva_question_set(
+        collection_name=col_name,
+        weak_concepts=weak_concepts,
+        difficulty=target_diff,
+        provider_id=preferred_provider,
+        session_id=reviva_session_id,
+    )
+
+    reviva_session = {
+        "session_id": reviva_session_id,
+        "parent_session_id": source_session_id,
+        "mode": "reviva",
+        "status": "active",
+        "project_path": source.get("project_path", col_name),
+        "collection_name": col_name,
+        "started_at": _now_iso(),
+        "ended_at": None,
+        "index_summary": source.get("index_summary"),
+        "viva_config": {
+            "mode": "reviva",
+            "parent_session_id": source_session_id,
+            "difficulty": exam["difficulty"],
+            "requested_questions": exam["requested_questions"],
+            "total_questions": exam["total_questions"],
+            "distribution": exam["distribution"],
+            "target_concepts": [wc["topic"] for wc in weak_concepts],
+            "provider_used": exam["provider_used"],
+            "model_used": exam["model_used"],
+            "fallback_from": exam.get("fallback_from"),
+            "fallback_reason": exam.get("fallback_reason"),
+        },
+        "viva_questions": exam["questions"],
+        "qa_history": [],
+        "average_score": 0.0,
+        "report": None,
+    }
+    _SESSIONS[reviva_session_id] = reviva_session
+
+    return {
+        "session_id": reviva_session_id,
+        "collection_name": col_name,
+        **reviva_session["viva_config"],
+        "questions": exam["questions"],
+    }
 
 
 def list_saved_sessions() -> List[Dict[str, Any]]:

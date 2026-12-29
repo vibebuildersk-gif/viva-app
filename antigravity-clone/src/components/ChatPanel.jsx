@@ -2,12 +2,16 @@ import { useState, useRef, useEffect } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { AntigravityMark } from './WelcomePanel'
+import EvaluationBreakdown from './EvaluationBreakdown'
 import {
   askOnce,
   checkHealth,
   endVivaSession,
   evaluateVivaAnswer,
+  fetchPerformanceHistory,
   fetchProviders,
+  fetchSessionReport,
+  startRevivaExam,
   startVivaExam,
   transcribeSpeech,
 } from '../utils/api'
@@ -117,6 +121,7 @@ export default function ChatPanel({
   projectKey = 'no_project',
   sessionInfo,
   indexingState,
+  revivaRequest,
   onSessionReport,
 }) {
   const [backendStatus, setBackendStatus] = useState({ checked: false, online: false, llm: '' })
@@ -147,6 +152,7 @@ export default function ChatPanel({
   const [vivaStats, setVivaStats] = useState({ count: 0, totalScore: 0 })
   const [vivaLoading, setVivaLoading] = useState(false)
   const [vivaError, setVivaError] = useState('')
+  const [perfHistory, setPerfHistory] = useState(null)
 
   // Voice Input State (Sarvam AI STT + Browser Web Speech fallback)
   const [speechLang, setSpeechLang] = useState('unknown')
@@ -353,6 +359,62 @@ export default function ChatPanel({
     }
   }
 
+  useEffect(() => {
+    if (mode !== 'viva' || !sessionInfo?.project_path) return
+    fetchPerformanceHistory(sessionInfo.project_path)
+      .then((data) => setPerfHistory(data))
+      .catch(() => {})
+  }, [mode, sessionInfo?.project_path, vivaExam])
+
+  const handleOpenLastReport = async () => {
+    const lastId = perfHistory?.sessions?.[perfHistory.sessions.length - 1]?.session_id
+    if (!lastId || !onSessionReport) return
+    try {
+      const full = await fetchSessionReport(lastId)
+      onSessionReport(full)
+    } catch (err) {
+      showNotice(err.message)
+    }
+  }
+
+  // Trigger targeted Re-Viva directly when launched from ReportPane
+  useEffect(() => {
+    if (!revivaRequest?.sourceSessionId) return
+    let cancelled = false
+
+    const launchReviva = async () => {
+      setMode('viva')
+      setVivaExam(null)
+      setVivaLoading(true)
+      setVivaError('')
+      setVivaEvaluation(null)
+      setVivaAnswer('')
+      setVivaStats({ count: 0, totalScore: 0 })
+      setQuestionIndex(0)
+      try {
+        const exam = await startRevivaExam({
+          sourceSessionId: revivaRequest.sourceSessionId,
+          difficulty: revivaRequest.difficulty || difficulty,
+          provider: selectedProvider,
+        })
+        if (cancelled) return
+        setVivaExam(exam)
+        if (exam.fallback_from) {
+          showNotice(`Provider "${exam.fallback_from}" failed; switched to "${exam.provider_used}".`)
+        }
+      } catch (err) {
+        if (!cancelled) setVivaError(err.message)
+      } finally {
+        if (!cancelled) setVivaLoading(false)
+      }
+    }
+
+    launchReviva()
+    return () => {
+      cancelled = true
+    }
+  }, [revivaRequest])
+
   const currentVivaQuestion = vivaExam?.questions?.[questionIndex] || null
 
   const handleSubmitVivaAnswer = async () => {
@@ -370,7 +432,7 @@ export default function ChatPanel({
       setVivaEvaluation({ ...res, student_answer: trimmed })
       setVivaStats((prev) => ({
         count: prev.count + 1,
-        totalScore: prev.totalScore + (res.score || 0),
+        totalScore: prev.totalScore + (res.overallScore ?? res.score ?? 0),
       }))
     } catch (err) {
       setVivaError(err.message)
@@ -524,7 +586,7 @@ export default function ChatPanel({
     : selectedModel.name
 
   const avgScore =
-    vivaStats.count > 0 ? (vivaStats.totalScore / vivaStats.count).toFixed(1) : '0.0'
+    vivaStats.count > 0 ? (vivaStats.totalScore / vivaStats.count).toFixed(2) : '0.00'
 
   return (
     <div className="chat-panel" style={{ width }}>
@@ -628,6 +690,28 @@ export default function ChatPanel({
                   Questions focus on your project&apos;s features, workflows, design choices, and architecture.
                 </p>
               </div>
+
+              {perfHistory && perfHistory.total_sessions > 0 && (
+                <div className="perf-tracker-card">
+                  <div className="perf-tracker-head">
+                    <span className="perf-tracker-title">Performance Tracker</span>
+                    <button type="button" className="probe-btn" onClick={handleOpenLastReport}>
+                      Report
+                    </button>
+                  </div>
+                  <div className="perf-tracker-stats">
+                    <span>Sessions: <strong>{perfHistory.total_sessions}</strong></span>
+                    <span>Latest: <strong>{perfHistory.latest_score}/10</strong></span>
+                    <span>Best: <strong>{perfHistory.best_score}/10</strong></span>
+                    <span>Eff: <strong>{perfHistory.latest_efficiency}%</strong></span>
+                  </div>
+                  {perfHistory.recurring_weaknesses?.length > 0 && (
+                    <div className="perf-tracker-weak">
+                      Focus areas: {perfHistory.recurring_weaknesses.slice(0, 3).map((w) => w.topic).join(', ')}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* AI Provider Selector */}
               <div className="config-group">
@@ -749,6 +833,9 @@ export default function ChatPanel({
               </div>
 
               <div className="viva-meta-strip">
+                {vivaExam.mode === 'reviva' && (
+                  <span className="viva-tag reviva">Re-Viva</span>
+                )}
                 <span className="viva-tag">{vivaExam.difficulty}</span>
                 {currentVivaQuestion?.category && (
                   <span className="viva-tag cat">{currentVivaQuestion.category}</span>
@@ -757,6 +844,12 @@ export default function ChatPanel({
                   {vivaExam.provider_used}
                 </span>
               </div>
+
+              {vivaExam.mode === 'reviva' && vivaExam.target_concepts?.length > 0 && (
+                <div className="reviva-focus-strip">
+                  Reassessing weak concepts: {vivaExam.target_concepts.join(' · ')}
+                </div>
+              )}
 
               {currentVivaQuestion && (
                 <div className="viva-question-card">
@@ -825,43 +918,54 @@ export default function ChatPanel({
 
               {vivaError && <div className="viva-error-banner">{vivaError}</div>}
 
-              {vivaEvaluation && (
-                <div className="viva-eval-card">
-                  <div className="viva-eval-head">
-                    <span className="viva-eval-score">{vivaEvaluation.score}/10</span>
-                    <span className={`viva-eval-verdict ${vivaEvaluation.score >= 7 ? 'good' : vivaEvaluation.score >= 4 ? 'mid' : 'low'}`}>
-                      {vivaEvaluation.verdict}
-                    </span>
-                  </div>
-
-                  {vivaEvaluation.criteria && (
-                    <div className="viva-criteria-grid">
-                      <div className="crit-chip">Correctness: <strong>{vivaEvaluation.criteria.correctness}</strong></div>
-                      <div className="crit-chip">Understanding: <strong>{vivaEvaluation.criteria.understanding}</strong></div>
-                      <div className="crit-chip">Relevance: <strong>{vivaEvaluation.criteria.relevance}</strong></div>
-                      <div className="crit-chip">Completeness: <strong>{vivaEvaluation.criteria.completeness}</strong></div>
+              {vivaEvaluation && (() => {
+                const displayScore = vivaEvaluation.overallScore ?? vivaEvaluation.score ?? 0
+                const hasPhase2Criteria = Boolean(vivaEvaluation.criteria?.technicalCorrectness)
+                return (
+                  <div className="viva-eval-card">
+                    <div className="viva-eval-head">
+                      <span className="viva-eval-score">{displayScore}/10</span>
+                      <span className={`viva-eval-verdict ${displayScore >= 7 ? 'good' : displayScore >= 4 ? 'mid' : 'low'}`}>
+                        {vivaEvaluation.scoreLevel?.level
+                          ? `${vivaEvaluation.verdict} · ${vivaEvaluation.scoreLevel.level}`
+                          : vivaEvaluation.verdict}
+                      </span>
                     </div>
-                  )}
 
-                  <p className="viva-eval-feedback">{vivaEvaluation.feedback}</p>
-                  {vivaEvaluation.ideal_answer && (
-                    <p className="viva-eval-ideal">
-                      <strong>Key Points:</strong> {vivaEvaluation.ideal_answer}
-                    </p>
-                  )}
+                    {hasPhase2Criteria ? (
+                      <EvaluationBreakdown evaluation={vivaEvaluation} />
+                    ) : (
+                      <>
+                        {vivaEvaluation.criteria && (
+                          <div className="viva-criteria-grid">
+                            <div className="crit-chip">Correctness: <strong>{vivaEvaluation.criteria.correctness}</strong></div>
+                            <div className="crit-chip">Understanding: <strong>{vivaEvaluation.criteria.understanding}</strong></div>
+                            <div className="crit-chip">Relevance: <strong>{vivaEvaluation.criteria.relevance}</strong></div>
+                            <div className="crit-chip">Completeness: <strong>{vivaEvaluation.criteria.completeness}</strong></div>
+                          </div>
+                        )}
+                        <p className="viva-eval-feedback">{vivaEvaluation.feedback}</p>
+                        {vivaEvaluation.ideal_answer && (
+                          <p className="viva-eval-ideal">
+                            <strong>Key Points:</strong> {vivaEvaluation.ideal_answer}
+                          </p>
+                        )}
+                      </>
+                    )}
 
-                  <button
-                    type="button"
-                    className="viva-next-btn"
-                    onClick={handleNextVivaQuestion}
-                    disabled={vivaLoading}
-                  >
-                    {questionIndex + 1 < vivaExam.questions.length
-                      ? 'Next Question →'
-                      : 'Finish & View Report →'}
-                  </button>
-                </div>
-              )}
+                    <button
+                      type="button"
+                      className="viva-next-btn"
+                      onClick={handleNextVivaQuestion}
+                      disabled={vivaLoading}
+                    >
+                      {questionIndex + 1 < vivaExam.questions.length
+                        ? 'Next Question →'
+                        : 'Finish & View Report →'}
+                    </button>
+                  </div>
+                )
+              })()}
               <div ref={bodyEndRef} />
             </div>
           )}

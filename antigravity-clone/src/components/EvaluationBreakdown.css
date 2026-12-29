@@ -1,0 +1,144 @@
+.eval-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.eval-criteria-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.eval-criterion-row {
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid #2c3036;
+  border-radius: 6px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.eval-criterion-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.eval-criterion-name {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #dcdcdc;
+}
+
+.eval-criterion-weight {
+  color: #7d8590;
+  font-weight: 400;
+}
+
+.eval-criterion-score {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.eval-criterion-score.good {
+  color: #6cc24a;
+}
+
+.eval-criterion-score.mid {
+  color: #f0a020;
+}
+
+.eval-criterion-score.low {
+  color: #e06c75;
+}
+
+.eval-bar-track {
+  height: 4px;
+  background: #2a2d32;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.eval-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.eval-bar-fill.good {
+  background: #6cc24a;
+}
+
+.eval-bar-fill.mid {
+  background: #f0a020;
+}
+
+.eval-bar-fill.low {
+  background: #e06c75;
+}
+
+.eval-criterion-feedback {
+  font-size: 11.5px;
+  color: #aeb4bc;
+  line-height: 1.45;
+  margin-top: 2px;
+}
+
+.eval-feedback-lists {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.eval-list-block {
+  background: rgba(255, 255, 255, 0.02);
+  border-left: 2.5px solid #444;
+  border-radius: 0 5px 5px 0;
+  padding: 6px 9px;
+}
+
+.eval-list-block.good {
+  border-left-color: #6cc24a;
+}
+
+.eval-list-block.low {
+  border-left-color: #e06c75;
+}
+
+.eval-list-block.mid {
+  border-left-color: #f0a020;
+}
+
+.eval-list-block.info {
+  border-left-color: #4fc3f7;
+}
+
+.eval-list-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: #d0d6de;
+  margin-bottom: 3px;
+}
+
+.eval-list {
+  margin: 0;
+  padding-left: 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.eval-list li {
+  font-size: 11.5px;
+  color: #b7bdc6;
+  line-height: 1.4;
+}
+
+.eval-breakdown.compact .eval-criteria-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+}

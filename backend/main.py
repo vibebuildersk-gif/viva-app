@@ -11,6 +11,7 @@ from pydantic import BaseModel
 import chromadb
 import ollama
 
+from evaluation import DifficultyLevel, get_rubric_metadata
 from indexer import CHROMA_PERSIST_DIR, index_project, index_uploaded_files
 from providers import (
     ProviderError,
@@ -26,7 +27,7 @@ from rag import (
     retrieve,
     stream_llm,
 )
-from session import end_session, get_session, list_saved_sessions, record_answer, start_session, start_viva_exam
+from session import end_session, get_performance_history, get_session, list_saved_sessions, record_answer, start_reviva_exam, start_session, start_viva_exam
 from viva import evaluate_answer, generate_question, reset_viva_history
 
 # Load environment variables
@@ -94,6 +95,9 @@ class EvaluateRequest(BaseModel):
     file_path: str = ""
     symbol_name: str = ""
     provider: Optional[str] = None
+    expected_concepts: Optional[List[str]] = None
+    project_context: Optional[str] = None
+    difficulty: Optional[DifficultyLevel] = None
 
 
 class StartVivaRequest(BaseModel):
@@ -102,6 +106,12 @@ class StartVivaRequest(BaseModel):
     project_path: Optional[str] = None
     difficulty: str = "Medium"
     num_questions: int = 10
+    provider: Optional[str] = None
+
+
+class StartRevivaRequest(BaseModel):
+    source_session_id: str
+    difficulty: Optional[str] = None
     provider: Optional[str] = None
 
 
@@ -123,6 +133,12 @@ def read_root():
         "status": "running",
         "docs_url": "/docs"
     }
+
+
+@app.get("/evaluation/rubric")
+def evaluation_rubric_endpoint():
+    """Return the centralized Phase 1 evaluation criteria, weights, and scoring scale."""
+    return get_rubric_metadata()
 
 
 @app.get("/health")
@@ -336,6 +352,26 @@ def viva_start_endpoint(req: StartVivaRequest):
         raise HTTPException(status_code=500, detail=f"Failed to start Viva session: {str(e)}")
 
 
+@app.post("/viva/reviva/start")
+def viva_reviva_start_endpoint(req: StartRevivaRequest):
+    """
+    Start a targeted Re-Viva session on only the weak/unanswered concepts
+    from a completed session, generating fresh non-duplicate questions.
+    """
+    try:
+        return start_reviva_exam(
+            source_session_id=req.source_session_id,
+            difficulty=req.difficulty,
+            provider_id=req.provider,
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to start Re-Viva: {str(e)}")
+
+
 @app.post("/speech/transcribe")
 async def speech_transcribe_endpoint(
     file: UploadFile = File(...),
@@ -409,6 +445,9 @@ def viva_evaluate_endpoint(req: EvaluateRequest):
             file_path=req.file_path,
             symbol_name=req.symbol_name,
             provider_id=req.provider,
+            expected_concepts=req.expected_concepts,
+            project_context=req.project_context,
+            difficulty=req.difficulty or "medium",
         )
         sid = req.session_id or result.get("session_id")
         if sid:
@@ -454,6 +493,12 @@ def session_start_endpoint(req: StartSessionRequest):
 def list_sessions_endpoint():
     """List all saved viva session reports."""
     return {"sessions": list_saved_sessions()}
+
+
+@app.get("/performance/history")
+def performance_history_endpoint(project_path: Optional[str] = None):
+    """Return cross-session performance tracking metrics, criterion averages, and progress timeline."""
+    return get_performance_history(project_path=project_path)
 
 
 @app.get("/session/{session_id}")

@@ -8,12 +8,22 @@ from typing import Any, Dict, List, Optional, Set
 import chromadb
 from dotenv import load_dotenv
 
+from evaluation import (
+    AnswerEvaluator,
+    DifficultyLevel,
+    EvaluationOutput,
+    OllamaAnswerEvaluator,
+    ProviderAnswerEvaluator,
+    get_score_level,
+    validate_evaluation_input,
+)
 from providers import generate_completion
-from rag import retrieve_project_context
+from rag import retrieve, retrieve_project_context
 
 load_dotenv()
 
 CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", "./chroma_db")
+OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "60"))
 
 # In-memory tracking of asked chunk/question IDs per session
 _ASKED_CHUNKS: Dict[str, Set[str]] = {}
@@ -375,6 +385,227 @@ def generate_viva_question_set(
     }
 
 
+def _request_reviva_question_batch(
+    project_context: str,
+    weak_concepts: List[Dict[str, Any]],
+    target_count: int,
+    difficulty: str,
+    existing_questions: List[str],
+    provider_id: Optional[str],
+) -> Dict[str, Any]:
+    concept_blocks = []
+    for idx, wc in enumerate(weak_concepts, start=1):
+        prev_qs = wc.get("previous_questions") or (
+            [wc["previous_question"]] if wc.get("previous_question") else []
+        )
+        missing = wc.get("missing_concepts") or []
+        mistakes = wc.get("mistakes") or []
+        refs = wc.get("reference_files") or []
+        lines = [
+            f"{idx}. Concept/Topic: {wc.get('topic', 'Project Concept')} (category: {wc.get('category', 'features')}, score: {wc.get('score', 0)}/10)"
+        ]
+        if prev_qs:
+            lines.append("   Previous question(s) DO NOT REPEAT OR PARAPHRASE: " + " | ".join(prev_qs))
+        if missing:
+            lines.append("   Concepts student missed: " + "; ".join(str(m) for m in missing[:4]))
+        if mistakes:
+            lines.append("   Student misconceptions: " + "; ".join(str(m) for m in mistakes[:3]))
+        if refs:
+            lines.append("   Relevant files: " + ", ".join(str(r) for r in refs[:3]))
+        concept_blocks.append("\n".join(lines))
+
+    avoid_block = ""
+    if existing_questions:
+        avoid_lines = "\n".join(f"- {q}" for q in existing_questions[-30:])
+        avoid_block = f"\nAlready asked/generated questions (STRICTLY FORBIDDEN to repeat or paraphrase):\n{avoid_lines}\n"
+
+    system_prompt = (
+        "You are a senior college external viva examiner conducting a targeted RE-VIVA reassessment.\n"
+        "The student struggled on specific concepts in their previous viva and must be re-tested ONLY on those concepts.\n\n"
+        "STRICT RULES:\n"
+        "1. Generate questions ONLY for the listed weak concepts—do NOT introduce unrelated topics.\n"
+        "2. NEVER repeat, reword trivially, or ask the same question from `Previous question(s)`.\n"
+        "3. Ask from a DIFFERENT angle on the SAME concept! For example:\n"
+        "   - If the previous question asked 'Why did you use X?', ask about key features of X, how X differs from alternatives, "
+        "what purpose/role X serves in this project, or how X interacts with other components.\n"
+        "   - Directly probe any concepts or misconceptions the student missed previously.\n"
+        "4. Stay strictly grounded in the provided project context; never invent technologies.\n"
+        f"5. {_difficulty_guidance(difficulty)}\n\n"
+        "Return a valid JSON object with a single key `questions` containing an array of objects, each with:\n"
+        '  "category": one of "features", "implementation", "technologies", "architecture",\n'
+        '  "topic": the exact weak concept/topic name being reassessed,\n'
+        '  "question": the fresh, different-angle viva question text,\n'
+        '  "expected_concepts": array of 2-4 concise concepts expected in a strong answer,\n'
+        '  "reference_files": array of 1-3 relevant file paths from the project.'
+    )
+
+    user_prompt = (
+        f"Generate EXACTLY {target_count} unique {difficulty}-level RE-VIVA questions covering ALL of these weak concepts:\n\n"
+        + "\n\n".join(concept_blocks)
+        + f"\n{avoid_block}\n"
+        f"### ACTUAL PROJECT CONTEXT\n{project_context}"
+    )
+
+    return generate_completion(
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        provider_id=provider_id,
+        json_mode=True,
+        max_tokens=3000,
+        temperature=0.4,
+        allow_fallback=True,
+    )
+
+
+def generate_reviva_question_set(
+    collection_name: str,
+    weak_concepts: List[Dict[str, Any]],
+    difficulty: str = "Medium",
+    provider_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Generate a targeted Re-Viva question set covering ONLY the student's weak concepts,
+    asking fresh questions from different angles and strictly avoiding previous questions.
+    """
+    if not weak_concepts:
+        raise ValueError("No weak concepts provided for Re-Viva.")
+
+    diff = difficulty if difficulty in VALID_DIFFICULTIES else "Medium"
+    session_key = session_id or collection_name
+
+    project_info = retrieve_project_context(collection_name)
+    if not project_info["sufficient_info"]:
+        raise ValueError(
+            "Insufficient project information indexed in ChromaDB. "
+            "Please open the project folder again before starting Re-Viva."
+        )
+
+    project_context = project_info["context_text"]
+    concepts_pool = weak_concepts[:10]
+    target_count = 2 if len(concepts_pool) == 1 else min(10, len(concepts_pool))
+
+    prior_questions: List[str] = []
+    for wc in concepts_pool:
+        for pq in wc.get("previous_questions") or []:
+            if isinstance(pq, str) and pq.strip():
+                prior_questions.append(pq.strip())
+        if isinstance(wc.get("previous_question"), str) and wc["previous_question"].strip():
+            prior_questions.append(wc["previous_question"].strip())
+
+    accepted: List[Dict[str, Any]] = []
+    seen_texts: List[str] = []
+    provider_used = None
+    model_used = None
+    fallback_from = None
+    fallback_reason = None
+
+    max_rounds = 3
+    round_num = 0
+    while len(accepted) < target_count and round_num < max_rounds:
+        round_num += 1
+        needed = target_count - len(accepted)
+        llm_res = _request_reviva_question_batch(
+            project_context=project_context,
+            weak_concepts=concepts_pool,
+            target_count=min(12, needed + 2),
+            difficulty=diff,
+            existing_questions=prior_questions + seen_texts,
+            provider_id=provider_used or provider_id,
+        )
+
+        provider_used = llm_res["provider_used"]
+        model_used = llm_res["model_used"]
+        if llm_res.get("fallback_from") and not fallback_from:
+            fallback_from = llm_res["fallback_from"]
+            fallback_reason = llm_res.get("fallback_reason")
+
+        try:
+            parsed = _parse_json_safe(llm_res["text"])
+            raw_list = parsed.get("questions", []) if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+        except Exception:
+            raw_list = []
+
+        for item in raw_list:
+            if len(accepted) >= target_count:
+                break
+            if not isinstance(item, dict):
+                continue
+            q_text = str(item.get("question", "")).strip()
+            if (
+                len(q_text) < 15
+                or _is_code_level_question(q_text)
+                or _is_duplicate_question(q_text, prior_questions + seen_texts)
+            ):
+                continue
+
+            cat = str(item.get("category", "features")).strip().lower()
+            if cat not in ("features", "implementation", "technologies", "architecture"):
+                cat = "features"
+            topic = str(item.get("topic", "Weak Concept")).strip()[:60]
+            refs = item.get("reference_files", [])
+            if not isinstance(refs, list):
+                refs = [str(refs)] if refs else []
+            refs = [str(r) for r in refs[:4]]
+            exp_concepts = item.get("expected_concepts", [])
+            if not isinstance(exp_concepts, list):
+                exp_concepts = []
+            exp_concepts = [str(c).strip() for c in exp_concepts if str(c).strip()][:5]
+
+            qid = str(uuid.uuid4())[:8]
+            q_record = {
+                "question_id": qid,
+                "index": len(accepted) + 1,
+                "session_id": session_key,
+                "collection_name": collection_name,
+                "category": cat,
+                "topic": topic,
+                "difficulty": diff,
+                "question": q_text,
+                "reference_files": refs,
+                "expected_concepts": exp_concepts,
+                "project_context": project_context[:6000],
+                "is_reviva": True,
+            }
+            accepted.append(q_record)
+            seen_texts.append(q_text)
+            _QUESTION_STORE[qid] = q_record
+
+    if not accepted:
+        raise RuntimeError("Failed to generate fresh non-duplicate Re-Viva questions.")
+
+    return {
+        "session_id": session_key,
+        "collection_name": collection_name,
+        "difficulty": diff,
+        "requested_questions": target_count,
+        "total_questions": len(accepted),
+        "distribution": {
+            cat: sum(1 for q in accepted if q["category"] == cat)
+            for cat in ("features", "implementation", "technologies", "architecture")
+        },
+        "provider_used": provider_used,
+        "model_used": model_used,
+        "fallback_from": fallback_from,
+        "fallback_reason": fallback_reason,
+        "questions": [
+            {
+                "question_id": q["question_id"],
+                "index": q["index"],
+                "category": q["category"],
+                "topic": q["topic"],
+                "difficulty": q["difficulty"],
+                "question": q["question"],
+                "reference_files": q["reference_files"],
+                "is_reviva": True,
+            }
+            for q in accepted
+        ],
+    }
+
+
 def _pick_chunk(collection_name: str, session_key: str) -> Dict[str, Any]:
     """Fallback single-chunk picker for legacy GET /viva/question calls."""
     chroma_client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
@@ -469,57 +700,73 @@ def generate_question(
     return record
 
 
-def _clamp_score(val: Any) -> int:
-    try:
-        return max(0, min(10, int(round(float(val)))))
-    except (TypeError, ValueError):
-        return 0
+def _derive_verdict(overall_score: float) -> str:
+    if overall_score >= 7.0:
+        return "Correct"
+    if overall_score >= 4.0:
+        return "Partially Correct"
+    return "Incorrect"
 
 
-def _parse_evaluation_json(raw_text: str) -> Dict[str, Any]:
-    """Extract rubric JSON object from LLM output safely."""
-    try:
-        parsed = _parse_json_safe(raw_text)
-        if not isinstance(parsed, dict):
-            raise ValueError("Not a JSON object")
-    except Exception:
-        parsed = {
-            "score": 5,
-            "verdict": "Partially Correct",
-            "criteria": {"correctness": 5, "understanding": 5, "relevance": 5, "completeness": 5},
-            "feedback": raw_text,
-            "ideal_answer": "",
-        }
+def _summarize_feedback(output: EvaluationOutput) -> str:
+    parts: List[str] = []
+    if output.strengths:
+        parts.append("Strengths: " + "; ".join(output.strengths[:2]))
+    if output.mistakes:
+        parts.append("Mistakes: " + "; ".join(output.mistakes[:2]))
+    if output.missingConcepts:
+        parts.append("Missing: " + "; ".join(output.missingConcepts[:2]))
+    if not parts:
+        parts.append(output.criteria.technicalCorrectness.feedback)
+    return " | ".join(parts)
 
-    raw_criteria = parsed.get("criteria") if isinstance(parsed.get("criteria"), dict) else {}
-    criteria = {
-        "correctness": _clamp_score(raw_criteria.get("correctness", parsed.get("score", 5))),
-        "understanding": _clamp_score(raw_criteria.get("understanding", parsed.get("score", 5))),
-        "relevance": _clamp_score(raw_criteria.get("relevance", parsed.get("score", 5))),
-        "completeness": _clamp_score(raw_criteria.get("completeness", parsed.get("score", 5))),
-    }
 
-    if "score" in parsed:
-        score = _clamp_score(parsed.get("score"))
-    else:
-        score = round(sum(criteria.values()) / 4)
+def _normalize_difficulty(value: Optional[str]) -> DifficultyLevel:
+    raw = (value or "medium").strip().lower()
+    if raw in ("easy", "medium", "hard"):
+        return raw  # type: ignore[return-value]
+    return "medium"
 
-    verdict = str(parsed.get("verdict", "")).strip()
-    if verdict not in ("Correct", "Partially Correct", "Incorrect"):
-        if score >= 7:
-            verdict = "Correct"
-        elif score >= 4:
-            verdict = "Partially Correct"
-        else:
-            verdict = "Incorrect"
 
-    return {
-        "score": score,
-        "verdict": verdict,
-        "criteria": criteria,
-        "feedback": str(parsed.get("feedback", "")).strip(),
-        "ideal_answer": str(parsed.get("ideal_answer", "")).strip(),
-    }
+def _build_project_context(
+    *,
+    code_chunk: Optional[str],
+    file_path: str,
+    symbol_name: str,
+    collection_name: Optional[str],
+    question: str,
+    explicit_context: Optional[str],
+) -> Optional[str]:
+    sections: List[str] = []
+    if explicit_context and explicit_context.strip():
+        sections.append(explicit_context.strip())
+
+    if code_chunk and code_chunk.strip():
+        sections.append(
+            f"Target Code ({file_path or 'unknown'} | {symbol_name or 'unknown'}):\n"
+            f"```\n{code_chunk.strip()}\n```"
+        )
+
+    if collection_name and question:
+        try:
+            related = retrieve(query=question, collection_name=collection_name, top_k=3)
+            added = 0
+            for item in related:
+                text = (item.get("text") or "").strip()
+                if not text or (code_chunk and text == code_chunk.strip()):
+                    continue
+                sections.append(
+                    f"Related Context ({item.get('file_path', 'unknown')} | {item.get('name', 'symbol')}):\n"
+                    f"```\n{text}\n```"
+                )
+                added += 1
+                if added >= 2:
+                    break
+        except Exception:
+            pass
+
+    combined = "\n\n".join(sections) if sections else ""
+    return combined[:5000] if combined else None
 
 
 def evaluate_answer(
@@ -531,85 +778,104 @@ def evaluate_answer(
     file_path: str = "",
     symbol_name: str = "",
     provider_id: Optional[str] = None,
+    expected_concepts: Optional[List[str]] = None,
+    project_context: Optional[str] = None,
+    difficulty: str = "medium",
+    evaluator: Optional[AnswerEvaluator] = None,
 ) -> Dict[str, Any]:
     """
-    Evaluate a student's typed or spoken viva answer based on:
-    Correctness, Understanding, Relevance, and Completeness.
-    Uses actual project context and accepts natural explanations in the student's own words.
+    Evaluate a student's typed or spoken viva answer using the Phase 2
+    Technical Examiner rubric, multi-provider LLM routing, and deterministic
+    backend weighted scoring.
     """
     topic = "Project Concept"
     category = "features"
-    difficulty = "Medium"
-    project_context = code_chunk or ""
+    display_difficulty = difficulty or "Medium"
+    collection_name: Optional[str] = None
+    stored_context: Optional[str] = None
     reference_files: List[str] = []
 
+    stored_expected: Optional[List[str]] = None
     if question_id and question_id in _QUESTION_STORE:
         stored = _QUESTION_STORE[question_id]
         question = question or stored["question"]
         session_id = session_id or stored.get("session_id")
+        collection_name = stored.get("collection_name")
         topic = stored.get("topic", topic)
         category = stored.get("category", category)
-        difficulty = stored.get("difficulty", difficulty)
+        display_difficulty = stored.get("difficulty", display_difficulty)
         reference_files = stored.get("reference_files", [])
-        if not project_context:
-            project_context = stored.get("project_context") or stored.get("chunk", {}).get("code", "")
+        stored_context = stored.get("project_context")
+        stored_expected = stored.get("expected_concepts")
+        if not code_chunk:
+            code_chunk = stored.get("chunk", {}).get("code")
         if not file_path:
-            file_path = ", ".join(reference_files) if reference_files else stored.get("chunk", {}).get("file_path", "")
+            file_path = (
+                ", ".join(reference_files)
+                if reference_files
+                else stored.get("chunk", {}).get("file_path", "")
+            )
         if not symbol_name:
             symbol_name = topic or stored.get("chunk", {}).get("name", "")
 
     if not question:
         raise ValueError("Provide a valid `question_id` or `question`.")
 
-    system_prompt = (
-        "You are a fair, supportive college external viva examiner grading a student's answer.\n"
-        "Evaluate the student's response using the actual project context on 4 criteria (each 0–10):\n"
-        "1. Correctness: Is the technical explanation accurate for this project?\n"
-        "2. Understanding: Does the student understand why and how it works?\n"
-        "3. Relevance: Does the answer directly address the question asked?\n"
-        "4. Completeness: Are the key points covered?\n\n"
-        "IMPORTANT: Do NOT require exact textbook wording or AI-like phrasing. Accept natural, informal, "
-        "or spoken explanations (including minor transcription quirks) if the core idea is right. "
-        "Give 0-2 if the answer is empty, irrelevant, or clearly wrong.\n\n"
-        "Return a valid JSON object with EXACT keys:\n"
-        '  "score": integer 0-10,\n'
-        '  "verdict": "Correct" | "Partially Correct" | "Incorrect",\n'
-        '  "criteria": {"correctness": int, "understanding": int, "relevance": int, "completeness": int},\n'
-        '  "feedback": constructive 2-3 sentence feedback explaining strengths and what could be added,\n'
-        '  "ideal_answer": concise 2-3 sentence model answer grounded in the actual project.'
+    resolved_context = _build_project_context(
+        code_chunk=code_chunk,
+        file_path=file_path,
+        symbol_name=symbol_name,
+        collection_name=collection_name,
+        question=question,
+        explicit_context=project_context or stored_context,
     )
 
-    user_prompt = (
-        f"Topic: {topic} ({category} | {difficulty})\n"
-        f"Relevant Files: {file_path or 'project workspace'}\n\n"
-        f"### Project Context\n{project_context[:5000]}\n\n"
-        f"### Viva Question\n{question}\n\n"
-        f"### Student's Answer\n{student_answer.strip() or '(no answer provided)'}"
+    concepts = [
+        c.strip()
+        for c in (expected_concepts or stored_expected or [])
+        if isinstance(c, str) and c.strip()
+    ]
+    if not concepts:
+        target_label = symbol_name or topic or "the project feature"
+        file_label = file_path or "the project workspace"
+        concepts = [
+            f"Purpose and workflow of {target_label}",
+            f"Implementation and design reasoning in {file_label}",
+        ]
+
+    normalized_difficulty = _normalize_difficulty(display_difficulty)
+    eval_input = validate_evaluation_input(
+        {
+            "question": question,
+            "studentAnswer": student_answer,
+            "expectedConcepts": concepts,
+            "projectContext": resolved_context,
+            "difficulty": normalized_difficulty,
+        }
     )
 
-    llm_res = generate_completion(
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        provider_id=provider_id,
-        json_mode=True,
-        max_tokens=500,
-        temperature=0.2,
-        allow_fallback=True,
-    )
+    active_evaluator = evaluator or ProviderAnswerEvaluator(provider_id=provider_id)
+    eval_output = active_evaluator.evaluate(eval_input)
+    output_dict = eval_output.model_dump()
+    meta = getattr(active_evaluator, "last_meta", None) or {}
 
-    result = _parse_evaluation_json(llm_res["text"])
-    result["question_id"] = question_id
-    result["session_id"] = session_id
-    result["question"] = question
-    result["file_path"] = file_path
-    result["symbol_name"] = symbol_name
-    result["topic"] = topic
-    result["category"] = category
-    result["difficulty"] = difficulty
-    result["provider_used"] = llm_res["provider_used"]
-    result["model_used"] = llm_res["model_used"]
-    result["fallback_from"] = llm_res.get("fallback_from")
-    result["fallback_reason"] = llm_res.get("fallback_reason")
-    return result
+    return {
+        **output_dict,
+        "score": eval_output.overallScore,
+        "verdict": _derive_verdict(eval_output.overallScore),
+        "feedback": _summarize_feedback(eval_output),
+        "scoreLevel": get_score_level(eval_output.overallScore),
+        "expectedConcepts": eval_input.expectedConcepts,
+        "question_id": question_id,
+        "session_id": session_id,
+        "question": question,
+        "file_path": file_path,
+        "symbol_name": symbol_name,
+        "topic": topic,
+        "category": category,
+        "difficulty": normalized_difficulty,
+        "provider_used": meta.get("provider_used", "ollama"),
+        "model_used": meta.get("model_used", ""),
+        "fallback_from": meta.get("fallback_from"),
+        "fallback_reason": meta.get("fallback_reason"),
+    }

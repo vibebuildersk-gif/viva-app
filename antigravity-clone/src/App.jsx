@@ -96,6 +96,7 @@ export default function App() {
   const [sessionInfo, setSessionInfo] = useState(() => saved.current?.sessionInfo || null)
   const [indexingState, setIndexingState] = useState({ loading: false, error: '' })
   const [vivaReport, setVivaReport] = useState(null)
+  const [revivaRequest, setRevivaRequest] = useState(null)
 
   // Clone Repository state
   const [cloneModalOpen, setCloneModalOpen] = useState(false)
@@ -503,7 +504,14 @@ export default function App() {
 
         <div className="editor-area">
           {vivaReport ? (
-            <ReportPane sessionReport={vivaReport} onClose={() => setVivaReport(null)} />
+            <ReportPane
+              sessionReport={vivaReport}
+              onClose={() => setVivaReport(null)}
+              onStartReviva={(sourceSessionId, difficulty) => {
+                setVivaReport(null)
+                setRevivaRequest({ sourceSessionId, difficulty, id: Date.now() })
+              }}
+            />
           ) : openTabs.length > 0 ? (
             <EditorPane
               tabs={openTabs}
@@ -533,6 +541,7 @@ export default function App() {
             projectKey={activeProjectKey}
             sessionInfo={sessionInfo}
             indexingState={indexingState}
+            revivaRequest={revivaRequest}
             onSessionReport={(ended) => setVivaReport(ended)}
           />
         </div>

@@ -174,6 +174,23 @@ export async function startVivaExam({
   return res.json()
 }
 
+export async function startRevivaExam({ sourceSessionId, difficulty, provider }) {
+  const res = await fetch(`${API_BASE}/viva/reviva/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      source_session_id: sourceSessionId,
+      difficulty: difficulty || null,
+      provider: provider || null,
+    }),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || `Failed to start Re-Viva (${res.status})`)
+  }
+  return res.json()
+}
+
 export async function transcribeSpeech({ audioBlob, language = 'unknown' }) {
   const formData = new FormData()
   formData.append('file', audioBlob, 'viva_answer.webm')
@@ -205,16 +222,67 @@ export async function getVivaQuestion({ sessionId, collectionName, difficulty, p
   return res.json()
 }
 
-export async function evaluateVivaAnswer({ questionId, sessionId, studentAnswer, provider }) {
+/**
+ * @typedef {'easy' | 'medium' | 'hard'} DifficultyLevel
+ *
+ * @typedef {Object} EvaluationInput
+ * @property {string} question
+ * @property {string} studentAnswer
+ * @property {string[]} expectedConcepts
+ * @property {string=} projectContext
+ * @property {DifficultyLevel} difficulty
+ *
+ * @typedef {Object} CriterionEvaluation
+ * @property {number} score
+ * @property {string} feedback
+ *
+ * @typedef {Object} EvaluationCriteria
+ * @property {CriterionEvaluation} technicalCorrectness
+ * @property {CriterionEvaluation} relevance
+ * @property {CriterionEvaluation} conceptualUnderstanding
+ * @property {CriterionEvaluation} reasoning
+ * @property {CriterionEvaluation} completeness
+ *
+ * @typedef {Object} EvaluationOutput
+ * @property {number} overallScore
+ * @property {EvaluationCriteria} criteria
+ * @property {string[]} strengths
+ * @property {string[]} mistakes
+ * @property {string[]} missingConcepts
+ * @property {string[]} improvementSuggestions
+ */
+
+export async function getEvaluationRubric() {
+  const res = await fetch(`${API_BASE}/evaluation/rubric`)
+  if (!res.ok) {
+    throw new Error(`Failed to fetch evaluation rubric (${res.status})`)
+  }
+  return res.json()
+}
+
+export async function evaluateVivaAnswer({
+  questionId,
+  sessionId,
+  studentAnswer,
+  provider,
+  expectedConcepts,
+  projectContext,
+  difficulty,
+}) {
+  const payload = {
+    question_id: questionId,
+    session_id: sessionId,
+    student_answer: studentAnswer,
+    provider: provider || null,
+  }
+  if (expectedConcepts !== undefined) payload.expected_concepts = expectedConcepts
+  if (projectContext !== undefined) payload.project_context = projectContext
+  if (difficulty !== undefined) payload.difficulty = difficulty
+
   const res = await fetch(`${API_BASE}/viva/evaluate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      question_id: questionId,
-      session_id: sessionId,
-      student_answer: studentAnswer,
-      provider: provider || null,
-    }),
+    body: JSON.stringify(payload),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
@@ -230,6 +298,25 @@ export async function endVivaSession(sessionId) {
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
     throw new Error(err.detail || `Failed to end session (${res.status})`)
+  }
+  return res.json()
+}
+
+export async function fetchPerformanceHistory(projectPath) {
+  const params = new URLSearchParams()
+  if (projectPath) params.set('project_path', projectPath)
+  const qs = params.toString()
+  const res = await fetch(`${API_BASE}/performance/history${qs ? `?${qs}` : ''}`)
+  if (!res.ok) {
+    throw new Error(`Failed to load performance history (${res.status})`)
+  }
+  return res.json()
+}
+
+export async function fetchSessionReport(sessionId) {
+  const res = await fetch(`${API_BASE}/session/${encodeURIComponent(sessionId)}`)
+  if (!res.ok) {
+    throw new Error(`Failed to load session report (${res.status})`)
   }
   return res.json()
 }
