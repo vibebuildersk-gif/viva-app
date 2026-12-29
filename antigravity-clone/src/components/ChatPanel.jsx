@@ -8,9 +8,11 @@ import {
   checkHealth,
   endVivaSession,
   evaluateVivaAnswer,
+  fetchKnowledgeBase,
   fetchPerformanceHistory,
   fetchProviders,
   fetchSessionReport,
+  retrieveSources,
   startRevivaExam,
   startVivaExam,
   transcribeSpeech,
@@ -153,6 +155,15 @@ export default function ChatPanel({
   const [vivaLoading, setVivaLoading] = useState(false)
   const [vivaError, setVivaError] = useState('')
   const [perfHistory, setPerfHistory] = useState(null)
+
+  // Knowledge Base Inspector State
+  const [kbData, setKbData] = useState(null)
+  const [kbLoading, setKbLoading] = useState(false)
+  const [kbError, setKbError] = useState('')
+  const [kbQuery, setKbQuery] = useState('')
+  const [kbSearchResults, setKbSearchResults] = useState([])
+  const [kbSearching, setKbSearching] = useState(false)
+  const [kbShowDetails, setKbShowDetails] = useState(false)
 
   // Voice Input State (Sarvam AI STT + Browser Web Speech fallback)
   const [speechLang, setSpeechLang] = useState('unknown')
@@ -365,6 +376,49 @@ export default function ChatPanel({
       .then((data) => setPerfHistory(data))
       .catch(() => {})
   }, [mode, sessionInfo?.project_path, vivaExam])
+
+  const loadKnowledgeBase = async () => {
+    setKbLoading(true)
+    setKbError('')
+    try {
+      const data = await fetchKnowledgeBase({
+        collectionName: sessionInfo?.collection_name,
+        sessionId: sessionInfo?.session_id,
+        projectPath: sessionInfo?.project_path,
+      })
+      setKbData(data)
+    } catch (err) {
+      setKbError(err.message)
+    } finally {
+      setKbLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (mode === 'kb') {
+      loadKnowledgeBase()
+    }
+  }, [mode, sessionInfo?.collection_name])
+
+  const handleKbSearch = async (e) => {
+    e.preventDefault()
+    const q = kbQuery.trim()
+    if (!q || !sessionInfo?.collection_name || kbSearching) return
+    setKbSearching(true)
+    try {
+      const chunks = await retrieveSources({
+        question: q,
+        collectionName: sessionInfo.collection_name,
+        sessionId: sessionInfo.session_id,
+        topK: 5,
+      })
+      setKbSearchResults(chunks)
+    } catch {
+      setKbSearchResults([])
+    } finally {
+      setKbSearching(false)
+    }
+  }
 
   const handleOpenLastReport = async () => {
     const lastId = perfHistory?.sessions?.[perfHistory.sessions.length - 1]?.session_id
@@ -660,6 +714,13 @@ export default function ChatPanel({
               >
                 Viva Mode
               </button>
+              <button
+                type="button"
+                className={`mode-tab ${mode === 'kb' ? 'active' : ''}`}
+                onClick={() => setMode('kb')}
+              >
+                Knowledge Base
+              </button>
             </div>
             {sessionInfo && (
               <span className="index-meta">
@@ -671,7 +732,251 @@ export default function ChatPanel({
       </div>
 
       {/* ── Main Panel Body ── */}
-      {mode === 'viva' ? (
+      {mode === 'kb' ? (
+        <div className="chat-body chat-body-scroll">
+          <div className="kb-container">
+            <div className="kb-header-row">
+              <div>
+                <h3 className="kb-title">Project Knowledge Base</h3>
+                <p className="kb-subtitle">
+                  Easy overview of what the AI learned from your project to ask viva questions and grade your answers.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="probe-btn"
+                onClick={loadKnowledgeBase}
+                disabled={kbLoading}
+              >
+                {kbLoading ? 'Refreshing…' : 'Refresh'}
+              </button>
+            </div>
+
+            {kbError && <div className="viva-error-banner">{kbError}</div>}
+
+            {/* Visual Flowchart: How Your Knowledge Base Works */}
+            <div className="kb-flowchart-card">
+              <div className="kb-section-title">How Your Knowledge Base Works</div>
+              <div className="kb-flow-steps">
+                <div className="kb-flow-node step1">
+                  <span className="kb-flow-num">1</span>
+                  <div className="kb-flow-text">
+                    <strong>Your Project Folder</strong>
+                    <span>
+                      {kbData?.active_collection
+                        ? `Reads ${kbData.active_collection.total_files} code & doc files (skips node_modules/.git)`
+                        : 'Open a folder to scan your source code and documentation'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="kb-flow-arrow" aria-hidden="true">↓</div>
+
+                <div className="kb-flow-node step2">
+                  <span className="kb-flow-num">2</span>
+                  <div className="kb-flow-text">
+                    <strong>Smart Code Reader (Tree-sitter)</strong>
+                    <span>Breaks files into meaningful concepts: classes, functions, routes &amp; docs</span>
+                  </div>
+                </div>
+
+                <div className="kb-flow-arrow" aria-hidden="true">↓</div>
+
+                <div className="kb-flow-node step3">
+                  <span className="kb-flow-num">3</span>
+                  <div className="kb-flow-text">
+                    <strong>Saved Knowledge Base (ChromaDB)</strong>
+                    <span>
+                      {kbData?.active_collection
+                        ? `${kbData.active_collection.total_chunks} searchable memory chunks stored locally`
+                        : 'Stores searchable vector memory locally on your machine'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="kb-flow-arrow" aria-hidden="true">↓</div>
+
+                <div className="kb-flow-node step4">
+                  <span className="kb-flow-num">4</span>
+                  <div className="kb-flow-text">
+                    <strong>AI Viva Examiner &amp; Grading</strong>
+                    <span>Finds relevant parts of your project to ask real questions and evaluate answers fairly</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {kbData && kbData.active_collection ? (
+              <>
+                {/* Readable Summary Metrics */}
+                <div className="kb-stats-grid">
+                  <div className="kb-stat-box">
+                    <span className="kb-stat-label">Files Read</span>
+                    <strong className="kb-stat-val">{kbData.active_collection.total_files}</strong>
+                  </div>
+                  <div className="kb-stat-box">
+                    <span className="kb-stat-label">Concepts Saved</span>
+                    <strong className="kb-stat-val">{kbData.active_collection.total_chunks}</strong>
+                  </div>
+                  <div className="kb-stat-box">
+                    <span className="kb-stat-label">Languages</span>
+                    <strong className="kb-stat-val">
+                      {Object.keys(kbData.active_collection.by_language || {}).length}
+                    </strong>
+                  </div>
+                </div>
+
+                {/* Project Areas Covered (Student-friendly grouping) */}
+                {kbData.active_collection.project_areas?.length > 0 && (
+                  <div className="kb-section">
+                    <div className="kb-section-title">What Your Project Covers</div>
+                    <div className="kb-list">
+                      {kbData.active_collection.project_areas.map((area, aIdx) => (
+                        <div key={aIdx} className="kb-area-card">
+                          <div className="kb-area-head">
+                            <span className="kb-area-name">{area.area}</span>
+                            <span className="kb-area-badge">
+                              {area.files} {area.files === 1 ? 'file' : 'files'} · {area.chunks} concepts
+                            </span>
+                          </div>
+                          {area.highlights?.length > 0 && (
+                            <p className="kb-area-highlights">
+                              Key parts: {area.highlights.join(', ')}
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Search What AI Sees */}
+                <div className="kb-section">
+                  <div className="kb-section-title">Test What the AI Finds</div>
+                  <form className="kb-search-form" onSubmit={handleKbSearch}>
+                    <input
+                      type="text"
+                      className="kb-search-input"
+                      placeholder="Ask a topic (e.g., login, database, API)…"
+                      value={kbQuery}
+                      onChange={(e) => setKbQuery(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="kb-search-btn"
+                      disabled={!kbQuery.trim() || kbSearching}
+                    >
+                      {kbSearching ? '…' : 'Find'}
+                    </button>
+                  </form>
+                </div>
+
+                {kbSearchResults.length > 0 && (
+                  <div className="kb-section">
+                    <div className="kb-section-title">Matching Project Parts</div>
+                    <div className="kb-list">
+                      {kbSearchResults.map((chunk, i) => {
+                        const shortFile = (chunk.file_path || '').split(/[\\/]/).pop() || chunk.file_path
+                        return (
+                          <div key={i} className="kb-result-card">
+                            <div className="kb-result-head">
+                              <span className="kb-file-name" title={chunk.file_path}>
+                                {shortFile} (lines {chunk.start_line}–{chunk.end_line})
+                              </span>
+                              {chunk.similarity !== null && (
+                                <span className="kb-sim-badge">
+                                  {(chunk.similarity * 100).toFixed(0)}% match
+                                </span>
+                              )}
+                            </div>
+                            <div className="kb-result-meta">
+                              {chunk.chunk_type}: <strong>{chunk.name}</strong>
+                            </div>
+                            <pre className="kb-result-snippet">{chunk.text.slice(0, 220)}</pre>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Collapsible Technical Details & Full File List */}
+                <div className="kb-section">
+                  <button
+                    type="button"
+                    className="kb-details-toggle"
+                    onClick={() => setKbShowDetails((v) => !v)}
+                  >
+                    <span>
+                      {kbShowDetails ? '▾' : '▸'} Technical Details &amp; All Indexed Files ({kbData.active_collection.files.length})
+                    </span>
+                  </button>
+
+                  {kbShowDetails && (
+                    <div className="kb-details-body">
+                      <div className="kb-info-card">
+                        <div className="kb-info-row">
+                          <span className="kb-info-label">Stored In</span>
+                          <code className="kb-info-path" title={kbData.storage_path}>
+                            backend/chroma_db
+                          </code>
+                        </div>
+                        <div className="kb-info-row">
+                          <span className="kb-info-label">Embedding Model</span>
+                          <span className="kb-info-val">{kbData.embed_model}</span>
+                        </div>
+                        <div className="kb-info-row">
+                          <span className="kb-info-label">Collection ID</span>
+                          <code className="kb-info-val">{kbData.active_collection.name}</code>
+                        </div>
+                      </div>
+
+                      <div className="kb-chips-group">
+                        {Object.entries(kbData.active_collection.by_language || {}).map(([lang, cnt]) => (
+                          <span key={lang} className="kb-chip lang">
+                            {lang}: {cnt}
+                          </span>
+                        ))}
+                        {Object.entries(kbData.active_collection.by_type || {}).map(([t, cnt]) => (
+                          <span key={t} className="kb-chip type">
+                            {t}: {cnt}
+                          </span>
+                        ))}
+                      </div>
+
+                      <div className="kb-list">
+                        {kbData.active_collection.files.map((f, idx) => (
+                          <div key={idx} className="kb-file-row">
+                            <div className="kb-file-top">
+                              <span className="kb-file-name" title={f.file_path}>
+                                {f.short_name || f.file_path}
+                                {f.folder ? <span className="kb-file-folder"> · {f.folder}</span> : null}
+                              </span>
+                              <span className="kb-file-count">{f.chunks} parts</span>
+                            </div>
+                            {f.symbols?.length > 0 && (
+                              <div className="kb-file-symbols">
+                                Includes: {f.symbols.join(', ')}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : kbData ? (
+              <div className="viva-empty-state">
+                <p className="viva-empty-title">No Project Folder Opened Yet</p>
+                <p className="viva-empty-sub">
+                  Open a project folder from the Explorer on the left to automatically build its Knowledge Base.
+                </p>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : mode === 'viva' ? (
         <div className="chat-body chat-body-scroll">
           {!sessionInfo ? (
             <div className="viva-empty-state">

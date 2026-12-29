@@ -239,6 +239,129 @@ def list_collections():
     return {"collections": result}
 
 
+@app.get("/knowledge-base")
+def knowledge_base_endpoint(
+    collection_name: Optional[str] = None,
+    session_id: Optional[str] = None,
+    project_path: Optional[str] = None,
+):
+    """
+    Inspect the local ChromaDB vector knowledge base: storage path, embedding model,
+    all persisted collections, and indexed files/chunk breakdown for the active project.
+    """
+    chroma_client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
+    cols = chroma_client.list_collections()
+    collections_summary = []
+    total_chunks = 0
+    for c in cols:
+        name = c.name if hasattr(c, "name") else str(c)
+        col_obj = chroma_client.get_collection(name=name)
+        cnt = col_obj.count()
+        total_chunks += cnt
+        collections_summary.append({
+            "name": name,
+            "count": cnt,
+            "metadata": col_obj.metadata or {},
+        })
+
+    target_name = None
+    if collection_name or session_id or project_path:
+        try:
+            target_name = resolve_collection_name(
+                collection_name=collection_name,
+                session_id=session_id,
+                project_path=project_path,
+            )
+        except ValueError:
+            target_name = None
+
+    active_collection = None
+    if target_name:
+        try:
+            col_obj = chroma_client.get_collection(name=target_name)
+            data = col_obj.get(include=["metadatas"])
+            metadatas = data.get("metadatas") or []
+
+            by_type: dict = {}
+            by_language: dict = {}
+            files_map: dict = {}
+            areas_map: dict = {}
+
+            def _classify_area(path_str: str, lang_str: str) -> str:
+                low = path_str.replace("\\", "/").lower()
+                if low.endswith(".md") or "/docs/" in low or "readme" in low:
+                    return "Documentation"
+                if "extension" in low or "manifest" in low:
+                    return "Browser Extension"
+                if "backend" in low or "server" in low or "routes" in low or "models" in low or lang_str == "python":
+                    return "Backend & API"
+                if "frontend" in low or "components" in low or "pages" in low or lang_str in ("html", "css", "tsx"):
+                    return "Frontend & UI"
+                if lang_str == "json" or "config" in low:
+                    return "Configuration"
+                return "Core Source"
+
+            for meta in metadatas:
+                m = meta or {}
+                ctype = str(m.get("chunk_type", "module"))
+                lang = str(m.get("language", "text"))
+                fpath = str(m.get("file_path", "unknown"))
+                sym = str(m.get("name", "")).strip()
+                clean_sym = "" if (not sym or sym.lower() == "anonymous" or sym.endswith(" imports") or " (part " in sym) else sym
+
+                by_type[ctype] = by_type.get(ctype, 0) + 1
+                by_language[lang] = by_language.get(lang, 0) + 1
+
+                if fpath not in files_map:
+                    norm = fpath.replace("\\", "/")
+                    parts = norm.split("/")
+                    short_name = parts[-1] if parts else fpath
+                    parent_dir = "/".join(parts[-3:-1]) if len(parts) > 2 else (parts[0] if len(parts) == 2 else "")
+                    area = _classify_area(fpath, lang)
+                    files_map[fpath] = {
+                        "file_path": fpath,
+                        "short_name": short_name,
+                        "folder": parent_dir,
+                        "area": area,
+                        "language": lang,
+                        "chunks": 0,
+                        "symbols": [],
+                    }
+                    if area not in areas_map:
+                        areas_map[area] = {"area": area, "files": 0, "chunks": 0, "highlights": []}
+                    areas_map[area]["files"] += 1
+
+                files_map[fpath]["chunks"] += 1
+                areas_map[files_map[fpath]["area"]]["chunks"] += 1
+                if clean_sym and clean_sym not in files_map[fpath]["symbols"] and len(files_map[fpath]["symbols"]) < 6:
+                    files_map[fpath]["symbols"].append(clean_sym)
+                if clean_sym and clean_sym not in areas_map[files_map[fpath]["area"]]["highlights"] and len(areas_map[files_map[fpath]["area"]]["highlights"]) < 6:
+                    areas_map[files_map[fpath]["area"]]["highlights"].append(clean_sym)
+
+            files_list = sorted(files_map.values(), key=lambda x: (-x["chunks"], x["file_path"]))
+            areas_list = sorted(areas_map.values(), key=lambda x: (-x["files"], x["area"]))
+            active_collection = {
+                "name": target_name,
+                "total_chunks": len(metadatas),
+                "total_files": len(files_list),
+                "by_type": by_type,
+                "by_language": by_language,
+                "project_areas": areas_list,
+                "files": files_list,
+            }
+        except Exception:
+            active_collection = None
+
+    return {
+        "storage_path": str(Path(CHROMA_PERSIST_DIR).resolve()),
+        "embed_model": EMBED_MODEL,
+        "total_collections": len(collections_summary),
+        "total_chunks": total_chunks,
+        "collections": collections_summary,
+        "active_collection": active_collection,
+    }
+
+
 @app.post("/retrieve")
 def retrieve_chunks_endpoint(req: AskRequest):
     """Retrieve the top-K relevant code chunks from ChromaDB without calling the LLM."""

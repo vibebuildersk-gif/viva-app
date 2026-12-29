@@ -320,3 +320,16 @@ export async function fetchSessionReport(sessionId) {
   }
   return res.json()
 }
+
+export async function fetchKnowledgeBase({ collectionName, sessionId, projectPath } = {}) {
+  const params = new URLSearchParams()
+  if (collectionName) params.set('collection_name', collectionName)
+  if (sessionId) params.set('session_id', sessionId)
+  if (projectPath) params.set('project_path', projectPath)
+  const qs = params.toString()
+  const res = await fetch(`${API_BASE}/knowledge-base${qs ? `?${qs}` : ''}`)
+  if (!res.ok) {
+    throw new Error(`Failed to load knowledge base (${res.status})`)
+  }
+  return res.json()
+}
