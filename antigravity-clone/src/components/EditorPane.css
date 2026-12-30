@@ -77,7 +77,8 @@
   padding: 0 14px;
   display: flex;
   align-items: center;
-  gap: 4px;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 11.5px;
   color: #777777;
   background: #1e1e1e;
@@ -85,6 +86,115 @@
   flex-shrink: 0;
   overflow: hidden;
   white-space: nowrap;
+}
+
+.breadcrumb-path {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+}
+
+.editor-svg-toggle {
+  background: #2a2d2e;
+  color: #cccccc;
+  border: 1px solid #3c3c3c;
+  border-radius: 4px;
+  padding: 1px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.editor-svg-toggle:hover {
+  background: #37373d;
+  color: #ffffff;
+}
+
+.editor-image-viewport {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px;
+  overflow: auto;
+  background: #1e1e1e;
+}
+
+.editor-image-frame {
+  max-width: 100%;
+  max-height: calc(100% - 40px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid #2e2e2e;
+  background-color: #161616;
+  background-image:
+    linear-gradient(45deg, #1d1d1d 25%, transparent 25%),
+    linear-gradient(-45deg, #1d1d1d 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #1d1d1d 75%),
+    linear-gradient(-45deg, transparent 75%, #1d1d1d 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+.editor-image-preview {
+  max-width: 100%;
+  max-height: 68vh;
+  object-fit: contain;
+  display: block;
+  border-radius: 4px;
+}
+
+.editor-image-meta {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 12px;
+  color: #9b9b9b;
+}
+
+.editor-empty-notice {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px;
+  text-align: center;
+  color: #9b9b9b;
+}
+
+.editor-empty-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: #e0e0e0;
+}
+
+.editor-empty-sub {
+  margin: 0;
+  font-size: 12.5px;
+  color: #888888;
+}
+
+.editor-restore-btn {
+  margin-top: 6px;
+  padding: 7px 14px;
+  border-radius: 5px;
+  border: none;
+  background: #0078d4;
+  color: #ffffff;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.editor-restore-btn:hover {
+  background: #106ebe;
 }
 
 .breadcrumb-seg {

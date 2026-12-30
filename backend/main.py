@@ -1,3 +1,5 @@
+import base64
+import mimetypes
 import os
 import re
 import subprocess
@@ -765,15 +767,42 @@ def workspace_children_endpoint(path: str):
     return {"children": _read_dir_nodes(target)}
 
 
+IMAGE_PREVIEW_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".avif", ".svg"
+}
+
+
 @app.get("/workspace/file")
 def workspace_file_endpoint(path: str):
-    """Return text content of a file on disk."""
+    """Return text content or base64 image preview data for a file on disk."""
     target = Path(path).resolve()
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail=f"File not found: {path}")
-    if target.stat().st_size > 2 * 1024 * 1024:
-        return {"content": f"// File is too large to preview ({target.name})"}
-    return {"content": target.read_text(encoding="utf-8", errors="replace")}
+
+    size = target.stat().st_size
+    ext = target.suffix.lower()
+
+    if ext in IMAGE_PREVIEW_EXTS:
+        if size > 15 * 1024 * 1024:
+            return {"kind": "binary", "content": f"// Image is too large to preview ({target.name})", "size": size}
+        raw_bytes = target.read_bytes()
+        mime_type, _ = mimetypes.guess_type(target.name)
+        if ext == ".svg":
+            mime_type = "image/svg+xml"
+        mime_type = mime_type or "application/octet-stream"
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        svg_text = raw_bytes.decode("utf-8", errors="replace") if ext == ".svg" and size <= 512 * 1024 else ""
+        return {
+            "kind": "image",
+            "dataUrl": f"data:{mime_type};base64,{b64}",
+            "mimeType": mime_type,
+            "content": svg_text,
+            "size": size,
+        }
+
+    if size > 2 * 1024 * 1024:
+        return {"kind": "text", "content": f"// File is too large to preview ({target.name})", "size": size}
+    return {"kind": "text", "content": target.read_text(encoding="utf-8", errors="replace"), "size": size}
 
 
 if __name__ == "__main__":

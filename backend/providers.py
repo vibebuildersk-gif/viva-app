@@ -1,4 +1,5 @@
 import os
+import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -59,6 +60,7 @@ class BaseLLMProvider(ABC):
         json_mode: bool = False,
         max_tokens: int = 1024,
         temperature: float = 0.3,
+        timeout_sec: float = 40.0,
     ) -> str:
         pass
 
@@ -95,16 +97,20 @@ class OllamaProvider(BaseLLMProvider):
         json_mode: bool = False,
         max_tokens: int = 1024,
         temperature: float = 0.3,
+        timeout_sec: float = 40.0,
     ) -> str:
         try:
             client = ollama.Client(host=OLLAMA_BASE_URL)
+            total_chars = sum(len(m.get("content", "")) for m in messages)
+            # Expand context dynamically so long Viva prompts never silently truncate the system prompt
+            num_ctx = 4096 if total_chars <= 10500 else 8192
             kwargs: Dict[str, Any] = {
                 "model": OLLAMA_LLM_MODEL,
                 "messages": messages,
                 "think": False,
                 "keep_alive": "30m",
                 "options": {
-                    "num_ctx": 4096,
+                    "num_ctx": num_ctx,
                     "num_predict": max_tokens,
                     "temperature": temperature,
                 },
@@ -156,6 +162,7 @@ class GeminiProvider(BaseLLMProvider):
         json_mode: bool = False,
         max_tokens: int = 1024,
         temperature: float = 0.3,
+        timeout_sec: float = 40.0,
     ) -> str:
         if not self.is_configured():
             raise ProviderError(self.provider_id, "GEMINI_API_KEY not configured", category="not_configured")
@@ -185,7 +192,12 @@ class GeminiProvider(BaseLLMProvider):
 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
         try:
-            r = httpx.post(url, params={"key": GEMINI_API_KEY}, json=payload, timeout=60.0)
+            r = httpx.post(
+                url,
+                params={"key": GEMINI_API_KEY},
+                json=payload,
+                timeout=httpx.Timeout(timeout_sec, connect=10.0),
+            )
         except Exception as exc:
             raise ProviderError(self.provider_id, f"Gemini connection error: {exc}") from exc
 
@@ -269,6 +281,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         json_mode: bool = False,
         max_tokens: int = 1024,
         temperature: float = 0.3,
+        timeout_sec: float = 40.0,
     ) -> str:
         if not self.is_configured():
             raise ProviderError(self.provider_id, f"{self._env_var} not configured", category="not_configured")
@@ -287,7 +300,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 f"{self._base_url}/chat/completions",
                 headers={"Authorization": f"Bearer {self._api_key}"},
                 json=payload,
-                timeout=60.0,
+                timeout=httpx.Timeout(timeout_sec, connect=10.0),
             )
         except Exception as exc:
             raise ProviderError(self.provider_id, f"{self.display_name} connection error: {exc}") from exc
@@ -344,6 +357,7 @@ def _update_runtime_state(pid: str, available: bool, status: str, reason: str) -
         "available": available,
         "status": status,
         "reason": reason,
+        "checked_at": time.time(),
     }
 
 
@@ -409,6 +423,7 @@ def generate_completion(
     max_tokens: int = 1024,
     temperature: float = 0.3,
     allow_fallback: bool = True,
+    timeout_sec: float = 40.0,
 ) -> Dict[str, Any]:
     """
     Centralized completion entrypoint used by Viva Mode.
@@ -421,12 +436,15 @@ def generate_completion(
 
     # Build ordered attempt chain without needlessly calling extra paid providers
     attempt_order = [primary_id]
+    now = time.time()
     if allow_fallback:
         for candidate in ("gemini", "ollama", "deepseek", "openai"):
             if candidate not in attempt_order:
                 prov = _LLM_PROVIDERS[candidate]
                 rt = _RUNTIME_STATE.get(candidate)
-                if prov.is_configured() and (rt is None or rt.get("available", True)):
+                # Recover cloud availability after a 60s cooldown instead of locking out forever
+                stale = rt is not None and (now - rt.get("checked_at", 0)) > 60.0
+                if prov.is_configured() and (rt is None or rt.get("available", True) or stale):
                     attempt_order.append(candidate)
         if "ollama" not in attempt_order:
             attempt_order.append("ollama")
@@ -446,6 +464,7 @@ def generate_completion(
                 json_mode=json_mode,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                timeout_sec=timeout_sec,
             )
             _update_runtime_state(pid, True, "available", f"Connected ({prov.get_model_name()})")
             return {
@@ -458,6 +477,7 @@ def generate_completion(
         except ProviderError as exc:
             _update_runtime_state(pid, False, exc.category, str(exc))
             errors.append(f"{pid}: {exc}")
+            print(f"[Provider Fallback] {pid} failed ({exc.category}): {exc}", flush=True)
             if idx == 0 and allow_fallback:
                 fallback_from = pid
                 fallback_reason = str(exc)
@@ -471,8 +491,8 @@ def generate_completion(
 
 def transcribe_audio_with_sarvam(
     audio_bytes: bytes,
-    filename: str = "recording.webm",
-    content_type: str = "audio/webm",
+    filename: str = "recording.wav",
+    content_type: str = "audio/wav",
     language_code: str = "unknown",
 ) -> Dict[str, Any]:
     """
@@ -484,6 +504,14 @@ def transcribe_audio_with_sarvam(
 
     allowed_langs = {"unknown", "en-IN", "hi-IN", "kn-IN"}
     lang = language_code if language_code in allowed_langs else "unknown"
+
+    # Strip codec params like ";codecs=opus" because Sarvam validates exact base MIME type
+    clean_mime = (content_type or "audio/wav").split(";")[0].strip().lower()
+    if clean_mime not in {
+        "audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp3", "audio/mpeg3",
+        "audio/x-mpeg-3", "audio/x-mp3", "audio/ogg", "audio/flac", "audio/aac", "audio/mp4", "audio/m4a",
+    }:
+        clean_mime = "audio/wav"
 
     data_fields: Dict[str, str] = {
         "model": SARVAM_STT_MODEL,
@@ -497,7 +525,7 @@ def transcribe_audio_with_sarvam(
             "https://api.sarvam.ai/speech-to-text",
             headers={"api-subscription-key": SARVAM_API_KEY},
             data=data_fields,
-            files={"file": (filename or "recording.webm", audio_bytes, content_type or "audio/webm")},
+            files={"file": (filename or "recording.wav", audio_bytes, clean_mime)},
             timeout=30.0,
         )
     except Exception as exc:

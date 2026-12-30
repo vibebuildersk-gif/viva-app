@@ -138,7 +138,12 @@ export async function fetchWorkspaceFile(path) {
   const res = await fetch(`${API_BASE}/workspace/file?path=${encodeURIComponent(path)}`)
   if (!res.ok) throw new Error('Failed to read file')
   const data = await res.json()
-  return data.content ?? ''
+  return {
+    kind: data.kind || 'text',
+    content: data.content ?? '',
+    dataUrl: data.dataUrl || null,
+    size: data.size ?? null,
+  }
 }
 
 export async function fetchProviders(probe = false) {
@@ -193,7 +198,9 @@ export async function startRevivaExam({ sourceSessionId, difficulty, provider })
 
 export async function transcribeSpeech({ audioBlob, language = 'unknown' }) {
   const formData = new FormData()
-  formData.append('file', audioBlob, 'viva_answer.webm')
+  const cleanType = (audioBlob?.type || 'audio/wav').split(';')[0].trim()
+  const ext = cleanType === 'audio/ogg' ? 'ogg' : cleanType === 'audio/mp3' || cleanType === 'audio/mpeg' ? 'mp3' : 'wav'
+  formData.append('file', audioBlob, `viva_answer.${ext}`)
   formData.append('language', language)
 
   const res = await fetch(`${API_BASE}/speech/transcribe`, {
@@ -264,6 +271,9 @@ export async function evaluateVivaAnswer({
   questionId,
   sessionId,
   studentAnswer,
+  question,
+  filePath,
+  symbolName,
   provider,
   expectedConcepts,
   projectContext,
@@ -275,6 +285,9 @@ export async function evaluateVivaAnswer({
     student_answer: studentAnswer,
     provider: provider || null,
   }
+  if (question) payload.question = question
+  if (filePath) payload.file_path = filePath
+  if (symbolName) payload.symbol_name = symbolName
   if (expectedConcepts !== undefined) payload.expected_concepts = expectedConcepts
   if (projectContext !== undefined) payload.project_context = projectContext
   if (difficulty !== undefined) payload.difficulty = difficulty

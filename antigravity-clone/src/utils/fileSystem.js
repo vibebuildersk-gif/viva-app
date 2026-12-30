@@ -1,4 +1,148 @@
 /**
+ * IndexedDB handle persistence so Chrome/Edge remembers opened directory handles across page reloads.
+ */
+const IDB_NAME = 'viva_workspace_db'
+const IDB_STORE = 'handles'
+const DIR_HANDLE_KEY = 'active_dir_handle'
+
+function openHandleDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      resolve(null)
+      return
+    }
+    const req = indexedDB.open(IDB_NAME, 1)
+    req.onupgradeneeded = () => {
+      const db = req.result
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE)
+      }
+    }
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  })
+}
+
+export async function saveDirectoryHandle(dirHandle) {
+  if (!dirHandle) return
+  try {
+    const db = await openHandleDb()
+    if (!db) return
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite')
+      tx.objectStore(IDB_STORE).put(dirHandle, DIR_HANDLE_KEY)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+    db.close()
+  } catch {
+    // Ignore IDB storage failures
+  }
+}
+
+export async function loadDirectoryHandle() {
+  try {
+    const db = await openHandleDb()
+    if (!db) return null
+    const handle = await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly')
+      const req = tx.objectStore(IDB_STORE).get(DIR_HANDLE_KEY)
+      req.onsuccess = () => resolve(req.result || null)
+      req.onerror = () => reject(req.error)
+    })
+    db.close()
+    return handle || null
+  } catch {
+    return null
+  }
+}
+
+export async function clearDirectoryHandle() {
+  try {
+    const db = await openHandleDb()
+    if (!db) return
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite')
+      tx.objectStore(IDB_STORE).delete(DIR_HANDLE_KEY)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+    db.close()
+  } catch {
+    // Ignore IDB errors
+  }
+}
+
+export async function ensureDirectoryPermission(dirHandle, requestIfNeeded = true) {
+  if (!dirHandle) return false
+  try {
+    if (typeof dirHandle.queryPermission === 'function') {
+      const state = await dirHandle.queryPermission({ mode: 'read' })
+      if (state === 'granted') return true
+      if (!requestIfNeeded) return false
+    }
+    if (requestIfNeeded && typeof dirHandle.requestPermission === 'function') {
+      const res = await dirHandle.requestPermission({ mode: 'read' })
+      return res === 'granted'
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Walk a FileSystemDirectoryHandle tree using a node's slash-separated path.
+ */
+export async function resolveNodeHandle(rootDirHandle, nodePath, kind = 'file') {
+  if (!rootDirHandle || !nodePath) return null
+  const parts = nodePath.split('/').filter(Boolean)
+  const relParts = parts[0] === rootDirHandle.name ? parts.slice(1) : parts
+
+  let currentDir = rootDirHandle
+  if (relParts.length === 0) {
+    return kind === 'directory' ? currentDir : null
+  }
+
+  for (let i = 0; i < relParts.length - 1; i++) {
+    currentDir = await currentDir.getDirectoryHandle(relParts[i])
+  }
+  const leaf = relParts[relParts.length - 1]
+  return kind === 'directory'
+    ? await currentDir.getDirectoryHandle(leaf)
+    : await currentDir.getFileHandle(leaf)
+}
+
+/**
+ * Attach live FileSystemHandle objects back onto a serialized localStorage tree node.
+ */
+export async function rehydrateTreeHandles(node, dirHandle) {
+  if (!node || !dirHandle) return node
+  if (!Array.isArray(node.children)) {
+    return { ...node, handle: dirHandle }
+  }
+  const handleMap = new Map()
+  try {
+    for await (const [name, childHandle] of dirHandle.entries()) {
+      handleMap.set(name, childHandle)
+    }
+  } catch {
+    return { ...node, handle: dirHandle }
+  }
+  const nextChildren = await Promise.all(
+    node.children.map(async (child) => {
+      const ch = handleMap.get(child.name)
+      if (!ch) return child
+      if (child.kind === 'directory' && ch.kind === 'directory') {
+        return rehydrateTreeHandles(child, ch)
+      }
+      return { ...child, handle: ch }
+    })
+  )
+  return { ...node, handle: dirHandle, children: nextChildren }
+}
+
+/**
  * Sort directory entries: folders first alphabetically, then files alphabetically.
  */
 export function sortNodes(nodes) {
@@ -129,28 +273,82 @@ export function buildTreeFromFileList(fileList) {
   return root
 }
 
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif', 'svg'])
+const BINARY_EXTS = new Set(['woff', 'woff2', 'ttf', 'eot', 'zip', 'tar', 'gz', 'exe', 'dll', 'pdf', 'mp4', 'mp3', 'wav', 'webm'])
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(file)
+  })
+}
+
 /**
- * Read text content of a file node (supports both FileSystemFileHandle and File).
+ * Read file contents cleanly for EditorPane (supports text/code AND image previews).
  */
-export async function readFileContent(node) {
+export async function readFileData(node) {
   let file = node.fileObj
   if (!file && node.handle) {
     file = await node.handle.getFile()
   }
-  if (!file) return ''
-
-  // Guard huge binary files
-  if (file.size > 1024 * 1024 * 2) {
-    return `// File is too large to preview (${(file.size / (1024 * 1024)).toFixed(2)} MB)`
+  if (!file) {
+    return { kind: 'text', content: '' }
   }
 
-  const ext = node.name.split('.').pop()?.toLowerCase()
-  const binaryExts = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'woff', 'woff2', 'ttf', 'eot', 'zip', 'exe', 'dll', 'pdf', 'mp4', 'mp3'])
-  if (binaryExts.has(ext)) {
-    return `// Binary file preview not available (${node.name}, ${file.size} bytes)`
+  const ext = node.name.split('.').pop()?.toLowerCase() || ''
+
+  if (IMAGE_EXTS.has(ext)) {
+    if (file.size > 15 * 1024 * 1024) {
+      return {
+        kind: 'binary',
+        content: `// Image is too large to preview (${(file.size / (1024 * 1024)).toFixed(2)} MB)`,
+        size: file.size,
+      }
+    }
+    let dataUrl = await fileToDataUrl(file)
+    if (ext === 'svg' && dataUrl.startsWith('data:text/plain')) {
+      dataUrl = dataUrl.replace('data:text/plain', 'data:image/svg+xml')
+    }
+    const textContent = ext === 'svg' && file.size <= 512 * 1024 ? await file.text() : ''
+    return {
+      kind: 'image',
+      dataUrl,
+      content: textContent,
+      size: file.size,
+    }
   }
 
-  return await file.text()
+  if (file.size > 2 * 1024 * 1024) {
+    return {
+      kind: 'text',
+      content: `// File is too large to preview (${(file.size / (1024 * 1024)).toFixed(2)} MB)`,
+      size: file.size,
+    }
+  }
+
+  if (BINARY_EXTS.has(ext)) {
+    return {
+      kind: 'binary',
+      content: `// Binary file preview not available (${node.name}, ${(file.size / 1024).toFixed(1)} KB)`,
+      size: file.size,
+    }
+  }
+
+  return {
+    kind: 'text',
+    content: await file.text(),
+    size: file.size,
+  }
+}
+
+/**
+ * Legacy helper returning plain text string.
+ */
+export async function readFileContent(node) {
+  const res = await readFileData(node)
+  return res.content || ''
 }
 
 const INDEX_IGNORED_DIRS = new Set([

@@ -265,6 +265,7 @@ def start_viva_exam(
         "difficulty": exam["difficulty"],
         "requested_questions": exam["requested_questions"],
         "total_questions": exam["total_questions"],
+        "identified_features": exam.get("identified_features", []),
         "distribution": exam["distribution"],
         "provider_used": exam["provider_used"],
         "model_used": exam["model_used"],

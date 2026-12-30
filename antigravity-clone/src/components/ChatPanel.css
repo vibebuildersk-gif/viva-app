@@ -484,8 +484,13 @@
 }
 
 .viva-start-btn:hover,
-.viva-next-btn:hover {
+.viva-next-btn:hover:not(:disabled) {
   background: #1084dc;
+}
+
+.viva-next-btn:disabled {
+  opacity: 0.72;
+  cursor: wait;
 }
 
 .viva-eval-card {
@@ -646,8 +651,8 @@
 }
 
 .provider-card.selected {
-  background: #1d2733;
-  border-color: #0078d4;
+  background: rgba(56, 189, 248, 0.12);
+  border-color: #38bdf8;
 }
 
 .provider-card.unavailable {
@@ -724,9 +729,47 @@
 }
 
 .config-pill.active {
-  background: #0078d4;
-  border-color: #0078d4;
-  color: #ffffff;
+  background: #38bdf8;
+  border-color: #7dd3fc;
+  color: #06283d;
+  font-weight: 600;
+  box-shadow: 0 0 0 1px rgba(125, 211, 252, 0.3);
+}
+
+.config-pill.active:hover {
+  background: #52c8fa;
+  border-color: #bae6fd;
+  color: #06283d;
+}
+
+.custom-count-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.custom-count-input {
+  flex: 1;
+  background: #1a1a1d;
+  border: 1px solid #38bdf8;
+  border-radius: 6px;
+  padding: 6px 10px;
+  color: #e6f6fe;
+  font-family: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.custom-count-input:focus {
+  border-color: #7dd3fc;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2);
+}
+
+.custom-count-hint {
+  font-size: 11px;
+  color: #7dd3fc;
+  white-space: nowrap;
 }
 
 .viva-dist-hint {

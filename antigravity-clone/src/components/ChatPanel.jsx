@@ -17,6 +17,7 @@ import {
   startVivaExam,
   transcribeSpeech,
 } from '../utils/api'
+import { convertBlobToWav } from '../utils/audioRecorder'
 import './ChatPanel.css'
 
 const INCLUDED_MODELS = [
@@ -34,7 +35,11 @@ const PAID_MODELS = [
 ]
 
 const DIFFICULTIES = ['Easy', 'Medium', 'Hard']
-const QUESTION_COUNTS = [10, 20, 30]
+const QUESTION_PRESETS = [
+  { id: '10', label: '10', value: 10 },
+  { id: '20', label: '20', value: 20 },
+  { id: 'custom', label: 'Custom', value: null },
+]
 const SPEECH_LANGUAGES = [
   { code: 'unknown', label: 'Auto-Detect' },
   { code: 'en-IN', label: 'English' },
@@ -144,15 +149,29 @@ export default function ChatPanel({
   const [probingProviders, setProbingProviders] = useState(false)
   const [selectedProvider, setSelectedProvider] = useState('gemini')
   const [difficulty, setDifficulty] = useState('Medium')
-  const [numQuestions, setNumQuestions] = useState(10)
+  const [questionMode, setQuestionMode] = useState('10') // '10' | '20' | 'custom'
+  const [customCountInput, setCustomCountInput] = useState('15')
+  const customInputRef = useRef(null)
+
+  const parsedCustom = parseInt(customCountInput, 10)
+  const numQuestions =
+    questionMode === '10'
+      ? 10
+      : questionMode === '20'
+      ? 20
+      : Number.isFinite(parsedCustom)
+      ? Math.max(1, Math.min(40, parsedCustom))
+      : 0
 
   // Viva Exam Session State
   const [vivaExam, setVivaExam] = useState(null) // { session_id, questions, provider_used, model_used, fallback_from, fallback_reason }
   const [questionIndex, setQuestionIndex] = useState(0)
   const [vivaAnswer, setVivaAnswer] = useState('')
   const [vivaEvaluation, setVivaEvaluation] = useState(null)
+  const [vivaHistory, setVivaHistory] = useState([])
   const [vivaStats, setVivaStats] = useState({ count: 0, totalScore: 0 })
   const [vivaLoading, setVivaLoading] = useState(false)
+  const [endingViva, setEndingViva] = useState(false)
   const [vivaError, setVivaError] = useState('')
   const [perfHistory, setPerfHistory] = useState(null)
 
@@ -264,6 +283,7 @@ export default function ChatPanel({
     setQuestionIndex(0)
     setVivaAnswer('')
     setVivaEvaluation(null)
+    setVivaHistory([])
     setVivaStats({ count: 0, totalScore: 0 })
     setVivaError('')
   }, [sessionInfo?.session_id])
@@ -343,9 +363,14 @@ export default function ChatPanel({
       setVivaError('Open or clone a project folder first before starting Viva Mode.')
       return
     }
+    if (!numQuestions || numQuestions < 1 || numQuestions > 40) {
+      setVivaError('Please enter a valid number of questions between 1 and 40.')
+      return
+    }
     setVivaLoading(true)
     setVivaError('')
     setVivaEvaluation(null)
+    setVivaHistory([])
     setVivaAnswer('')
     setVivaStats({ count: 0, totalScore: 0 })
     setQuestionIndex(0)
@@ -442,6 +467,7 @@ export default function ChatPanel({
       setVivaLoading(true)
       setVivaError('')
       setVivaEvaluation(null)
+      setVivaHistory([])
       setVivaAnswer('')
       setVivaStats({ count: 0, totalScore: 0 })
       setQuestionIndex(0)
@@ -482,11 +508,39 @@ export default function ChatPanel({
         sessionId: vivaExam.session_id,
         studentAnswer: trimmed,
         provider: vivaExam.provider_used || selectedProvider,
+        question: currentVivaQuestion.question,
+        filePath: currentVivaQuestion.file_path,
+        symbolName: currentVivaQuestion.symbol_name,
       })
-      setVivaEvaluation({ ...res, student_answer: trimmed })
+      const evaluated = { ...res, student_answer: trimmed }
+      const itemScore = res.overallScore ?? res.score ?? 0
+      setVivaEvaluation(evaluated)
+      setVivaHistory((prev) => [
+        ...prev,
+        {
+          question_id: currentVivaQuestion.question_id,
+          question: currentVivaQuestion.question,
+          category: currentVivaQuestion.category,
+          topic: currentVivaQuestion.topic,
+          difficulty: vivaExam.difficulty,
+          student_answer: trimmed,
+          score: itemScore,
+          overallScore: itemScore,
+          verdict: res.verdict ?? '',
+          criteria: res.criteria ?? {},
+          feedback: res.feedback ?? '',
+          ideal_answer: res.ideal_answer ?? '',
+          strengths: res.strengths ?? [],
+          mistakes: res.mistakes ?? [],
+          missingConcepts: res.missingConcepts ?? [],
+          improvementSuggestions: res.improvementSuggestions ?? [],
+          file_path: currentVivaQuestion.file_path,
+          symbol_name: currentVivaQuestion.symbol_name,
+        },
+      ])
       setVivaStats((prev) => ({
         count: prev.count + 1,
-        totalScore: prev.totalScore + (res.overallScore ?? res.score ?? 0),
+        totalScore: prev.totalScore + itemScore,
       }))
     } catch (err) {
       setVivaError(err.message)
@@ -508,20 +562,75 @@ export default function ChatPanel({
     }
   }
 
+  const buildFallbackReport = (sid) => {
+    const qa = vivaHistory
+    const total = vivaExam?.questions?.length || qa.length
+    const answered = qa.length
+    const avg = answered ? +(qa.reduce((s, x) => s + (x.overallScore ?? x.score ?? 0), 0) / answered).toFixed(2) : 0
+    const strong = qa.filter((x) => (x.overallScore ?? x.score ?? 0) >= 7).map((x) => x.topic || x.category || 'Topic')
+    const weak = qa.filter((x) => (x.overallScore ?? x.score ?? 0) < 5).map((x) => x.topic || x.category || 'Topic')
+    const weakQuestions = qa.filter((x) => (x.overallScore ?? x.score ?? 0) < 7)
+    const efficiencyPercent = total ? +((answered ? (qa.filter((x) => (x.overallScore ?? x.score ?? 0) >= 7).length / total) * 100 : 0)).toFixed(1) : 0
+    const verdict = avg >= 8 ? 'Strong' : avg >= 6 ? 'Satisfactory' : avg >= 4 ? 'Needs Improvement' : 'Weak'
+    return {
+      session_id: sid,
+      project_path: sessionInfo?.project_path || '',
+      ended_at: new Date().toISOString(),
+      status: 'completed',
+      questions_asked: total,
+      answers_submitted: answered,
+      average_score: avg,
+      efficiency_percent: efficiencyPercent,
+      needs_reviva: efficiencyPercent < 70 || weakQuestions.length > 0,
+      weak_concepts: [...new Set(weakQuestions.map((x) => x.topic || x.category).filter(Boolean))],
+      weak_questions: weakQuestions,
+      qa_history: qa,
+      report: {
+        overall_score: avg,
+        verdict,
+        executive_summary: `Evaluated ${answered} of ${total} question(s) locally with an average score of ${avg}/10 (${verdict}).`,
+        strengths: [...new Set(strong)],
+        weaknesses: [...new Set(weak)],
+        weakness_analysis: weakQuestions.map((x) => ({
+          concept: x.topic || x.category || 'General Concept',
+          category: x.category || 'General',
+          score: x.overallScore ?? x.score ?? 0,
+          mistakes: x.mistakes || [],
+          missing_concepts: x.missingConcepts || [],
+          how_to_overcome: x.improvementSuggestions || [],
+        })),
+        recommendations: weak.length
+          ? [`Review: ${[...new Set(weak)].join(', ')}`]
+          : ['Great grasp of the tested project topics.'],
+      },
+    }
+  }
+
   const handleEndViva = async () => {
     const sid = vivaExam?.session_id || sessionInfo?.session_id
-    if (!sid) return
+    if (!sid || endingViva) return
     setVivaLoading(true)
+    setEndingViva(true)
+    setVivaError('')
     try {
       const ended = await endVivaSession(sid)
       setVivaExam(null)
       setVivaEvaluation(null)
       setVivaAnswer('')
-      if (onSessionReport) onSessionReport(ended)
+      if (onSessionReport) onSessionReport(ended, 'report')
     } catch (err) {
-      setVivaError(err.message)
+      if (vivaHistory.length > 0 && onSessionReport) {
+        const localEnded = buildFallbackReport(sid)
+        setVivaExam(null)
+        setVivaEvaluation(null)
+        setVivaAnswer('')
+        onSessionReport(localEnded, 'report')
+      } else {
+        setVivaError(err.message)
+      }
     } finally {
       setVivaLoading(false)
+      setEndingViva(false)
     }
   }
 
@@ -603,9 +712,10 @@ export default function ChatPanel({
             return
           }
           setIsTranscribing(true)
-          setVoiceStatus('Transcribing with Sarvam AI…')
+          setVoiceStatus('Converting audio & transcribing with Sarvam AI…')
           try {
-            const res = await transcribeSpeech({ audioBlob: blob, language: speechLang })
+            const wavBlob = await convertBlobToWav(blob)
+            const res = await transcribeSpeech({ audioBlob: wavBlob, language: speechLang })
             if (res.transcript) {
               setVivaAnswer((prev) => (prev ? `${prev} ${res.transcript}` : res.transcript))
               setVoiceStatus(`Transcribed (${res.language_code}) — edit if needed, then click Submit.`)
@@ -1098,17 +1208,42 @@ export default function ChatPanel({
               <div className="config-group">
                 <label className="config-label">Number of Questions</label>
                 <div className="pill-group">
-                  {QUESTION_COUNTS.map((cnt) => (
-                    <button
-                      key={cnt}
-                      type="button"
-                      className={`config-pill ${numQuestions === cnt ? 'active' : ''}`}
-                      onClick={() => setNumQuestions(cnt)}
-                    >
-                      {cnt}
-                    </button>
-                  ))}
+                  {QUESTION_PRESETS.map((preset) => {
+                    const active = questionMode === preset.id
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`config-pill ${active ? 'active' : ''}`}
+                        onClick={() => {
+                          setQuestionMode(preset.id)
+                          if (preset.id === 'custom') {
+                            setTimeout(() => customInputRef.current?.focus(), 0)
+                          }
+                        }}
+                      >
+                        {preset.label}
+                      </button>
+                    )
+                  })}
                 </div>
+                {questionMode === 'custom' && (
+                  <div className="custom-count-row">
+                    <input
+                      ref={customInputRef}
+                      type="number"
+                      min={1}
+                      max={40}
+                      className="custom-count-input"
+                      placeholder="Enter number (e.g. 15)"
+                      value={customCountInput}
+                      onChange={(e) => setCustomCountInput(e.target.value)}
+                    />
+                    <span className="custom-count-hint">
+                      {numQuestions > 0 ? `${numQuestions} questions` : '1–40'}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="viva-dist-hint">
@@ -1121,7 +1256,7 @@ export default function ChatPanel({
                 type="button"
                 className="start-viva-btn"
                 onClick={handleStartViva}
-                disabled={vivaLoading}
+                disabled={vivaLoading || !numQuestions}
               >
                 {vivaLoading
                   ? `Generating ${numQuestions} project questions…`
@@ -1144,9 +1279,9 @@ export default function ChatPanel({
                   type="button"
                   className="viva-end-btn"
                   onClick={handleEndViva}
-                  disabled={vivaLoading}
+                  disabled={vivaLoading || endingViva}
                 >
-                  End Viva
+                  {endingViva ? 'Generating…' : 'End Viva'}
                 </button>
               </div>
 
@@ -1275,9 +1410,11 @@ export default function ChatPanel({
                       type="button"
                       className="viva-next-btn"
                       onClick={handleNextVivaQuestion}
-                      disabled={vivaLoading}
+                      disabled={vivaLoading || endingViva}
                     >
-                      {questionIndex + 1 < vivaExam.questions.length
+                      {endingViva
+                        ? 'Generating Report…'
+                        : questionIndex + 1 < vivaExam.questions.length
                         ? 'Next Question →'
                         : 'Finish & View Report →'}
                     </button>
