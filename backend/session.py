@@ -169,6 +169,7 @@ def start_viva_exam(
         "difficulty": exam["difficulty"],
         "requested_questions": exam["requested_questions"],
         "total_questions": exam["total_questions"],
+        "identified_features": exam.get("identified_features", []),
         "distribution": exam["distribution"],
         "provider_used": exam["provider_used"],
         "model_used": exam["model_used"],
@@ -242,36 +243,47 @@ def _generate_summary_and_suggestions(
         }
 
     summary_lines = [
-        f"- {q.get('topic', 'Topic')} [{q.get('category', 'feature')}]: {q['score']}/10 ({q['verdict']})"
+        (
+            f"- {q.get('topic', 'Topic')} [{q.get('category', 'feature')}]: "
+            f"{q['score']}/10 ({q['verdict']}) | Feedback: {q.get('feedback', '')[:120]}"
+        )
         for q in qa_history
     ]
     prompt = (
         f"A student completed a project viva with {stats['correct_answers']} correct answers out of "
-        f"{stats['total_questions']} questions (average score {stats['average_score']}/10).\n"
-        f"Results:\n" + "\n".join(summary_lines) + "\n\n"
+        f"{stats['total_questions']} answered questions (average score {stats['average_score']}/10).\n"
+        f"Weak topics: {', '.join(stats['weak_topics']) or 'None'}\n"
+        f"Strong topics: {', '.join(stats['strong_topics']) or 'None'}\n"
+        f"Per-question results:\n" + "\n".join(summary_lines) + "\n\n"
+        "Write in clear, simple everyday English (no complex words, and never mention AI models, LLM, Gemini, or Ollama).\n"
         "Return a JSON object with exact keys:\n"
-        '  "recommendation": concise 2-3 sentence overall performance summary,\n'
-        '  "suggestions": array of 3-4 short actionable improvement suggestions tailored to the weak topics.'
+        '  "recommendation": 2-3 simple sentences telling the student how well prepared they are overall,\n'
+        '  "suggestions": array of 3-4 short, simple, actionable tips explaining exact areas where they should improve.'
     )
 
     try:
+        is_cloud = (provider_id or "").lower() != "ollama"
         res = generate_completion(
             messages=[
-                {"role": "system", "content": "You are a helpful college external viva examiner writing a final evaluation report."},
+                {
+                    "role": "system",
+                    "content": "You are a helpful college viva examiner writing a clear, encouraging preparation report in simple English.",
+                },
                 {"role": "user", "content": prompt},
             ],
             provider_id=provider_id,
             json_mode=True,
-            max_tokens=400,
+            max_tokens=320,
             temperature=0.3,
-            allow_fallback=True,
+            allow_fallback=False if is_cloud else True,
+            timeout_sec=12.0 if is_cloud else 25.0,
         )
         parsed = json.loads(res["text"])
         rec = str(parsed.get("recommendation", "")).strip()
         sugs = parsed.get("suggestions", [])
         if isinstance(sugs, list) and sugs:
             return {
-                "recommendation": rec or "Session evaluation complete.",
+                "recommendation": rec or "Viva session finished.",
                 "suggestions": [str(s).strip() for s in sugs[:5] if str(s).strip()],
             }
     except Exception:
@@ -279,16 +291,18 @@ def _generate_summary_and_suggestions(
 
     fallback_sugs = []
     if stats["weak_topics"]:
-        fallback_sugs.append(f"Review the design and end-to-end flow of: {', '.join(stats['weak_topics'][:3])}.")
-    fallback_sugs.append("Practice explaining why each frontend and backend technology was chosen for your project.")
-    fallback_sugs.append("Be prepared to walk through user workflows and system architecture clearly in your own words.")
+        fallback_sugs.append(f"Spend extra time practicing these topics: {', '.join(stats['weak_topics'][:3])}.")
+    low_items = [q for q in qa_history if (q.get("score") or 0) < 7 and q.get("feedback")]
+    for item in low_items[:2]:
+        fallback_sugs.append(f"{item.get('topic', 'Topic')}: {item['feedback']}")
+    fallback_sugs.append("Practice explaining why you picked each tool and how features work step by step.")
 
     rec = (
-        "Strong grasp of your project's features, design choices, and architecture."
+        "You have a strong understanding of your project and answered most questions clearly."
         if stats["average_score"] >= 7
-        else "Good foundation, with room to strengthen your explanations of system architecture and feature workflows."
+        else "You know the basics of your project, and practicing the weak areas below will make you much more confident."
     )
-    return {"recommendation": rec, "suggestions": fallback_sugs}
+    return {"recommendation": rec, "suggestions": fallback_sugs[:4]}
 
 
 def end_session(session_id: str, provider_id: Optional[str] = None) -> Dict[str, Any]:

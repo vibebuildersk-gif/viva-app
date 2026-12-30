@@ -16,7 +16,7 @@ export default function WelcomePanel({ onOpenFolder, onCloneRepo }) {
           <div className="welcome-logo-wrap">
             <AntigravityMark size={58} />
           </div>
-          <h1 className="welcome-title">Antigravity IDE</h1>
+          <h1 className="welcome-title">Viva Simulator</h1>
         </div>
 
         <div className="action-buttons">

@@ -11,6 +11,7 @@ import {
   startVivaExam,
   transcribeSpeech,
 } from '../utils/api'
+import { convertBlobToWav } from '../utils/audioRecorder'
 import './ChatPanel.css'
 
 const INCLUDED_MODELS = [
@@ -28,7 +29,26 @@ const PAID_MODELS = [
 ]
 
 const DIFFICULTIES = ['Easy', 'Medium', 'Hard']
-const QUESTION_COUNTS = [10, 20, 30]
+const QUESTION_PRESETS = [
+  { id: '10', label: '10', value: 10 },
+  { id: '20', label: '20', value: 20 },
+  { id: 'custom', label: 'Custom', value: null },
+]
+// Friendly non-technical mode names (hide Ollama, Qwen, Gemini, LLM, ChatGPT, DeepSeek from Viva UI)
+const EXAMINER_MODES = {
+  ollama: {
+    name: 'Standard Mode',
+    readyDesc: 'Runs offline on your computer',
+    offDesc: 'Currently offline',
+    shortLabel: 'Standard',
+  },
+  gemini: {
+    name: 'Fast Mode',
+    readyDesc: 'Quick response & evaluation',
+    offDesc: 'Currently unavailable',
+    shortLabel: 'Fast',
+  },
+}
 const SPEECH_LANGUAGES = [
   { code: 'unknown', label: 'Auto-Detect' },
   { code: 'en-IN', label: 'English' },
@@ -132,20 +152,34 @@ export default function ChatPanel({
   const [messages, setMessages] = useState(() => loadProjectMessages(projectKey))
   const [isGenerating, setIsGenerating] = useState(false)
 
-  // Viva Mode Configuration & Providers
+  // Viva Mode Configuration & Modes
   const [providersInfo, setProvidersInfo] = useState({ providers: [], speech: null, default_provider: 'ollama' })
   const [probingProviders, setProbingProviders] = useState(false)
   const [selectedProvider, setSelectedProvider] = useState('gemini')
   const [difficulty, setDifficulty] = useState('Medium')
-  const [numQuestions, setNumQuestions] = useState(10)
+  const [questionMode, setQuestionMode] = useState('10') // '10' | '20' | 'custom'
+  const [customCountInput, setCustomCountInput] = useState('15')
+  const customInputRef = useRef(null)
+
+  const parsedCustom = parseInt(customCountInput, 10)
+  const numQuestions =
+    questionMode === '10'
+      ? 10
+      : questionMode === '20'
+      ? 20
+      : Number.isFinite(parsedCustom)
+      ? Math.max(1, Math.min(40, parsedCustom))
+      : 0
 
   // Viva Exam Session State
   const [vivaExam, setVivaExam] = useState(null) // { session_id, questions, provider_used, model_used, fallback_from, fallback_reason }
   const [questionIndex, setQuestionIndex] = useState(0)
   const [vivaAnswer, setVivaAnswer] = useState('')
   const [vivaEvaluation, setVivaEvaluation] = useState(null)
+  const [vivaHistory, setVivaHistory] = useState([])
   const [vivaStats, setVivaStats] = useState({ count: 0, totalScore: 0 })
   const [vivaLoading, setVivaLoading] = useState(false)
+  const [endingViva, setEndingViva] = useState(false)
   const [vivaError, setVivaError] = useState('')
 
   // Voice Input State (Sarvam AI STT + Browser Web Speech fallback)
@@ -188,7 +222,10 @@ export default function ChatPanel({
     try {
       const info = await fetchProviders(probe)
       setProvidersInfo(info)
-      const availableIds = (info.providers || []).filter((p) => p.available).map((p) => p.id)
+      const availableIds = (info.providers || [])
+        .filter((p) => p.id === 'ollama' || p.id === 'gemini')
+        .filter((p) => p.available)
+        .map((p) => p.id)
       if (availableIds.length > 0 && !availableIds.includes(selectedProvider)) {
         setSelectedProvider(availableIds.includes('gemini') ? 'gemini' : availableIds[0])
       }
@@ -247,6 +284,7 @@ export default function ChatPanel({
     setQuestionIndex(0)
     setVivaAnswer('')
     setVivaEvaluation(null)
+    setVivaHistory([])
     setVivaStats({ count: 0, totalScore: 0 })
     setVivaError('')
   }, [sessionInfo?.session_id])
@@ -326,9 +364,14 @@ export default function ChatPanel({
       setVivaError('Open or clone a project folder first before starting Viva Mode.')
       return
     }
+    if (questionMode === 'custom' && (!Number.isFinite(parsedCustom) || parsedCustom < 1 || parsedCustom > 40)) {
+      setVivaError('Please enter a valid number of questions between 1 and 40.')
+      return
+    }
     setVivaLoading(true)
     setVivaError('')
     setVivaEvaluation(null)
+    setVivaHistory([])
     setVivaAnswer('')
     setVivaStats({ count: 0, totalScore: 0 })
     setQuestionIndex(0)
@@ -344,7 +387,8 @@ export default function ChatPanel({
       })
       setVivaExam(exam)
       if (exam.fallback_from) {
-        showNotice(`Provider "${exam.fallback_from}" failed; switched to "${exam.provider_used}".`)
+        const switchedLabel = EXAMINER_MODES[exam.provider_used]?.name || 'Backup Mode'
+        showNotice(`Primary mode was busy; switched to ${switchedLabel}.`)
       }
     } catch (err) {
       setVivaError(err.message)
@@ -365,9 +409,29 @@ export default function ChatPanel({
         questionId: currentVivaQuestion.question_id,
         sessionId: vivaExam.session_id,
         studentAnswer: trimmed,
+        question: currentVivaQuestion.question,
+        filePath: (currentVivaQuestion.reference_files || []).join(', '),
+        symbolName: currentVivaQuestion.topic || '',
         provider: vivaExam.provider_used || selectedProvider,
       })
-      setVivaEvaluation({ ...res, student_answer: trimmed })
+      const evaluated = { ...res, student_answer: trimmed }
+      setVivaEvaluation(evaluated)
+      setVivaHistory((prev) => [
+        ...prev,
+        {
+          question_id: currentVivaQuestion.question_id,
+          question: currentVivaQuestion.question,
+          category: currentVivaQuestion.category,
+          topic: currentVivaQuestion.topic,
+          difficulty: vivaExam.difficulty,
+          student_answer: trimmed,
+          score: res.score ?? 0,
+          verdict: res.verdict ?? '',
+          criteria: res.criteria ?? {},
+          feedback: res.feedback ?? '',
+          ideal_answer: res.ideal_answer ?? '',
+        },
+      ])
       setVivaStats((prev) => ({
         count: prev.count + 1,
         totalScore: prev.totalScore + (res.score || 0),
@@ -392,10 +456,50 @@ export default function ChatPanel({
     }
   }
 
+  const buildFallbackReport = (sid) => {
+    const qa = vivaHistory
+    const total = vivaExam?.questions?.length || qa.length
+    const answered = qa.length
+    const avg = answered > 0 ? Number((qa.reduce((s, item) => s + (item.score || 0), 0) / answered).toFixed(2)) : 0
+    const correct = qa.filter((item) => (item.score ?? 0) >= 7 || item.verdict === 'Correct').length
+    const strong = [...new Set(qa.filter((i) => (i.score ?? 0) >= 7).map((i) => `${i.topic} (${i.category})`))]
+    const weak = [...new Set(qa.filter((i) => (i.score ?? 0) < 7).map((i) => `${i.topic} (${i.category})`))]
+    const suggestions = weak.length > 0
+      ? [
+          `Spend extra time reviewing: ${weak.slice(0, 3).join(', ')}.`,
+          'Practice explaining how each project feature works step by step in simple words.',
+        ]
+      : [
+          'Good job! Keep practicing how the frontend, backend, and storage work together.',
+        ]
+    return {
+      session_id: sid || 'viva-summary',
+      project_path: sessionInfo?.project_path || 'Current Project',
+      qa_history: qa,
+      average_score: avg,
+      report: {
+        total_questions: total,
+        answered_questions: answered,
+        correct_answers: correct,
+        average_score: avg,
+        difficulty: vivaExam?.difficulty || difficulty,
+        strong_topics: strong,
+        weak_topics: weak,
+        suggestions,
+        recommendation:
+          avg >= 7
+            ? 'You understand your project well and explained most features clearly.'
+            : 'You know the basics of your project. Practicing the weak areas below will boost your score.',
+      },
+    }
+  }
+
   const handleEndViva = async () => {
     const sid = vivaExam?.session_id || sessionInfo?.session_id
-    if (!sid) return
+    if (!sid || endingViva) return
     setVivaLoading(true)
+    setEndingViva(true)
+    setVivaError('')
     try {
       const ended = await endVivaSession(sid)
       setVivaExam(null)
@@ -403,9 +507,19 @@ export default function ChatPanel({
       setVivaAnswer('')
       if (onSessionReport) onSessionReport(ended)
     } catch (err) {
-      setVivaError(err.message)
+      // Fallback: still generate the summary report from evaluated Q&A history if backend session expired
+      if (vivaHistory.length > 0 && onSessionReport) {
+        const localEnded = buildFallbackReport(sid)
+        setVivaExam(null)
+        setVivaEvaluation(null)
+        setVivaAnswer('')
+        onSessionReport(localEnded)
+      } else {
+        setVivaError(err.message)
+      }
     } finally {
       setVivaLoading(false)
+      setEndingViva(false)
     }
   }
 
@@ -487,9 +601,10 @@ export default function ChatPanel({
             return
           }
           setIsTranscribing(true)
-          setVoiceStatus('Transcribing with Sarvam AI…')
+          setVoiceStatus('Converting audio & transcribing with Sarvam AI…')
           try {
-            const res = await transcribeSpeech({ audioBlob: blob, language: speechLang })
+            const wavBlob = await convertBlobToWav(blob)
+            const res = await transcribeSpeech({ audioBlob: wavBlob, language: speechLang })
             if (res.transcript) {
               setVivaAnswer((prev) => (prev ? `${prev} ${res.transcript}` : res.transcript))
               setVoiceStatus(`Transcribed (${res.language_code}) — edit if needed, then click Submit.`)
@@ -539,7 +654,7 @@ export default function ChatPanel({
               className={`backend-dot ${backendStatus.online ? 'online' : 'offline'}`}
               title={
                 backendStatus.online
-                  ? `Backend online (${backendStatus.llm})`
+                  ? 'Backend connected'
                   : 'Backend offline (run uvicorn on port 8000)'
               }
             />
@@ -629,10 +744,10 @@ export default function ChatPanel({
                 </p>
               </div>
 
-              {/* AI Provider Selector */}
+              {/* Viva Session Mode (no ChatGPT / DeepSeek / technical model names) */}
               <div className="config-group">
                 <div className="config-label-row">
-                  <label className="config-label">AI Examiner Provider</label>
+                  <label className="config-label">Mode</label>
                   <button
                     type="button"
                     className="probe-btn"
@@ -644,38 +759,43 @@ export default function ChatPanel({
                 </div>
 
                 <div className="provider-list">
-                  {(providersInfo.providers || []).map((p) => {
-                    const isSelected = selectedProvider === p.id
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        className={`provider-card ${isSelected ? 'selected' : ''} ${!p.available ? 'unavailable' : ''}`}
-                        onClick={() => setSelectedProvider(p.id)}
-                        title={p.reason}
-                      >
-                        <div className="provider-card-top">
-                          <span className="provider-name">{p.name}</span>
-                          <span className={`provider-badge ${p.status}`}>
-                            {p.status === 'available'
-                              ? 'Ready'
-                              : p.status === 'configured'
-                              ? 'Configured'
-                              : p.status === 'rate_limited'
-                              ? 'No Credits'
-                              : p.status === 'not_configured'
-                              ? 'Not Set'
-                              : 'Offline'}
+                  {(providersInfo.providers || [])
+                    .filter((p) => p.id === 'ollama' || p.id === 'gemini')
+                    .map((p) => {
+                      const isSelected = selectedProvider === p.id
+                      const meta = EXAMINER_MODES[p.id] || {
+                        name: 'Standard Mode',
+                        readyDesc: 'Ready for viva',
+                        offDesc: 'Currently unavailable',
+                      }
+                      const badgeText = p.available
+                        ? 'Ready'
+                        : p.status === 'rate_limited'
+                        ? 'Busy'
+                        : 'Offline'
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className={`provider-card ${isSelected ? 'selected' : ''} ${!p.available ? 'unavailable' : ''}`}
+                          onClick={() => setSelectedProvider(p.id)}
+                        >
+                          <div className="provider-card-top">
+                            <span className="provider-name">{meta.name}</span>
+                            <span className={`provider-badge ${p.status}`}>
+                              {badgeText}
+                            </span>
+                          </div>
+                          <span className="provider-reason">
+                            {p.available ? meta.readyDesc : meta.offDesc}
                           </span>
-                        </div>
-                        <span className="provider-reason">{p.reason}</span>
-                      </button>
-                    )
-                  })}
+                        </button>
+                      )
+                    })}
                 </div>
               </div>
 
-              {/* Difficulty Selector */}
+              {/* Difficulty Selector (Sky blue when selected) */}
               <div className="config-group">
                 <label className="config-label">Difficulty</label>
                 <div className="pill-group">
@@ -692,21 +812,47 @@ export default function ChatPanel({
                 </div>
               </div>
 
-              {/* Number of Questions */}
+              {/* Number of Questions (10, 20, Custom) */}
               <div className="config-group">
                 <label className="config-label">Number of Questions</label>
                 <div className="pill-group">
-                  {QUESTION_COUNTS.map((cnt) => (
-                    <button
-                      key={cnt}
-                      type="button"
-                      className={`config-pill ${numQuestions === cnt ? 'active' : ''}`}
-                      onClick={() => setNumQuestions(cnt)}
-                    >
-                      {cnt}
-                    </button>
-                  ))}
+                  {QUESTION_PRESETS.map((preset) => {
+                    const active = questionMode === preset.id
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`config-pill ${active ? 'active' : ''}`}
+                        onClick={() => {
+                          setQuestionMode(preset.id)
+                          if (preset.id === 'custom') {
+                            setTimeout(() => customInputRef.current?.focus(), 0)
+                          }
+                        }}
+                      >
+                        {preset.label}
+                      </button>
+                    )
+                  })}
                 </div>
+
+                {questionMode === 'custom' && (
+                  <div className="custom-count-row">
+                    <input
+                      ref={customInputRef}
+                      type="number"
+                      min={1}
+                      max={40}
+                      className="custom-count-input"
+                      placeholder="Enter number (e.g. 15)"
+                      value={customCountInput}
+                      onChange={(e) => setCustomCountInput(e.target.value)}
+                    />
+                    <span className="custom-count-hint">
+                      {numQuestions > 0 ? `${numQuestions} questions` : '1–40'}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="viva-dist-hint">
@@ -722,7 +868,7 @@ export default function ChatPanel({
                 disabled={vivaLoading}
               >
                 {vivaLoading
-                  ? `Generating ${numQuestions} project questions…`
+                  ? `Generating ${numQuestions || ''} project questions…`
                   : 'Start Viva'}
               </button>
             </div>
@@ -742,9 +888,9 @@ export default function ChatPanel({
                   type="button"
                   className="viva-end-btn"
                   onClick={handleEndViva}
-                  disabled={vivaLoading}
+                  disabled={vivaLoading || endingViva}
                 >
-                  End Viva
+                  {endingViva ? 'Generating…' : 'End Viva'}
                 </button>
               </div>
 
@@ -753,8 +899,8 @@ export default function ChatPanel({
                 {currentVivaQuestion?.category && (
                   <span className="viva-tag cat">{currentVivaQuestion.category}</span>
                 )}
-                <span className="viva-provider-tag" title={vivaExam.model_used}>
-                  {vivaExam.provider_used}
+                <span className="viva-provider-tag">
+                  {EXAMINER_MODES[vivaExam.provider_used]?.shortLabel || 'Standard'}
                 </span>
               </div>
 
@@ -854,9 +1000,11 @@ export default function ChatPanel({
                     type="button"
                     className="viva-next-btn"
                     onClick={handleNextVivaQuestion}
-                    disabled={vivaLoading}
+                    disabled={vivaLoading || endingViva}
                   >
-                    {questionIndex + 1 < vivaExam.questions.length
+                    {endingViva
+                      ? 'Generating Report…'
+                      : questionIndex + 1 < vivaExam.questions.length
                       ? 'Next Question →'
                       : 'Finish & View Report →'}
                   </button>
@@ -1004,7 +1152,7 @@ export default function ChatPanel({
                   className="model-usage-btn"
                   onClick={() => {
                     setModelMenuOpen(false)
-                    showNotice('Local Ollama: qwen3:8b + nomic-embed-text active.')
+                    showNotice('Project assistant connected and active.')
                   }}
                 >
                   <div className="model-usage-left">

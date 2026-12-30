@@ -92,7 +92,7 @@ export default function TitleBar({
 
       {/* Center: title */}
       <div className="titlebar-center">
-        <span className="titlebar-title">Antigravity IDE</span>
+        <span className="titlebar-title">Viva Simulator</span>
       </div>
 
       {/* Right: Settings + 3-dots + plus */}

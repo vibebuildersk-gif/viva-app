@@ -210,6 +210,18 @@ export function FileIcon({ name }) {
     )
   }
 
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif', 'svg'].includes(ext)) {
+    return (
+      <span className="tree-icon-wrap">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+          <rect x="3" y="4" width="18" height="16" rx="2" stroke="#a074c4" strokeWidth="1.5" fill="none" />
+          <circle cx="8.5" cy="9.5" r="1.5" fill="#a074c4" />
+          <path d="M21 16l-5-5-4 4-3-3-6 6" stroke="#a074c4" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </span>
+    )
+  }
+
   return (
     <span className="tree-icon-wrap">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none">

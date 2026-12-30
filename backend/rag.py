@@ -220,35 +220,57 @@ def ask_llm(
 # ──────────────────────────────────────────────────────────────────────
 
 _VIVA_RETRIEVAL_QUERIES = [
-    ("overview_and_docs", "project purpose overview README goals documentation problem solved"),
-    ("features_and_workflows", "implemented user features UI components pages workflows interactions"),
-    ("backend_and_implementation", "API endpoints routes server implementation business logic services"),
-    ("tech_and_architecture", "package dependencies database schema storage architecture integration"),
+    ("overview_and_docs", "README project objectives documentation features implemented"),
+    ("ui_workflows", "React UI components pages forms voice input buttons user workflow"),
+    ("backend_routes", "FastAPI endpoints routes controllers RAG pipeline viva evaluation"),
+    ("storage_and_ai", "ChromaDB embeddings Ollama Qwen Gemini Sarvam OpenAI database sessions"),
 ]
 
 
+def _classify_viva_bucket(file_path: str, chunk_type: str) -> str:
+    lower = file_path.lower().replace("\\", "/")
+    fname = lower.split("/")[-1]
+    if (
+        fname in ("index.html", "main.jsx", "main.tsx", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", ".gitignore")
+        or lower.endswith(".css")
+        or lower.endswith(".svg")
+        or "/sessions/" in lower
+        or lower.startswith("sessions/")
+        or "antigravity-ide-clone/" in lower
+    ):
+        return "boilerplate"
+    if "readme" in fname or chunk_type == "doc" or fname in ("package.json", "requirements.txt", "pyproject.toml"):
+        return "docs_and_stack"
+    if any(k in lower for k in ("/components/", "/pages/", "/views/", "app.jsx", "app.tsx")):
+        return "frontend_features"
+    if any(k in lower for k in ("main.py", "server.", "routes", "rag.py", "viva.py", "providers.py", "session.py", "indexer.py", "controller", "service")):
+        return "backend_and_ai"
+    return "utils_and_data"
+
+
 def _chunk_priority_score(file_path: str, chunk_type: str) -> int:
-    """Rank chunks so README, docs, manifests, and core modules surface first for Viva Mode."""
-    lower = file_path.lower()
-    if "readme" in lower or chunk_type == "doc":
-        return 100
-    if any(name in lower for name in ("package.json", "requirements.txt", "pyproject.toml", "firebase.json", "index.html")):
-        return 90
-    if any(part in lower for part in ("main.", "app.", "server.", "api.", "rag.", "viva.", "session.", "indexer.")):
-        return 75
-    if chunk_type in ("class", "function", "module"):
-        return 60
+    """Rank chunks so real feature modules, docs, and APIs rank well above boilerplate CSS/HTML."""
+    bucket = _classify_viva_bucket(file_path, chunk_type)
+    if bucket == "boilerplate":
+        return 5
     if chunk_type == "import":
-        return 30
-    return 40
+        return 15
+    if bucket == "docs_and_stack":
+        return 95
+    if bucket == "backend_and_ai":
+        return 90
+    if bucket == "frontend_features":
+        return 85
+    return 70
 
 
-def retrieve_project_context(collection_name: str, max_chars: int = 12000) -> Dict[str, Any]:
+def retrieve_project_context(collection_name: str, max_chars: int = 13000) -> Dict[str, Any]:
     """
     Dedicated Viva Mode retrieval strategy over ChromaDB:
-    1. Gathers an accurate file inventory from ChromaDB metadata.
-    2. Prioritizes README/documentation, manifests (package.json/requirements.txt), UI & backend workflows.
-    3. Combines semantic ChromaDB retrieval across 4 architectural facets without losing grounding.
+    1. Builds an accurate file & language inventory from ChromaDB metadata.
+    2. Ensures balanced feature coverage across Docs/Manifests, Frontend UI, Backend/AI, and Storage/Utils
+       (filtering out CSS/HTML boilerplate unless no real code exists).
+    3. Combines per-file representation with 4-facet ChromaDB vector retrieval.
     """
     chroma_client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
     collection = chroma_client.get_collection(name=collection_name)
@@ -270,7 +292,7 @@ def retrieve_project_context(collection_name: str, max_chars: int = 12000) -> Di
 
     file_set = set()
     lang_set = set()
-    priority_entries: List[Dict[str, Any]] = []
+    all_entries: List[Dict[str, Any]] = []
 
     for cid, doc, meta in zip(ids, docs, metas):
         m = meta or {}
@@ -280,7 +302,7 @@ def retrieve_project_context(collection_name: str, max_chars: int = 12000) -> Di
         name = m.get("name", "unknown")
         file_set.add(fpath)
         lang_set.add(lang)
-        priority_entries.append({
+        all_entries.append({
             "id": cid,
             "file_path": fpath,
             "language": lang,
@@ -289,19 +311,29 @@ def retrieve_project_context(collection_name: str, max_chars: int = 12000) -> Di
             "start_line": m.get("start_line", 1),
             "end_line": m.get("end_line", 1),
             "text": doc,
+            "bucket": _classify_viva_bucket(fpath, ctype),
             "priority": _chunk_priority_score(fpath, ctype),
         })
 
-    # Always include highest-priority documentation, manifests & entry files
-    priority_entries.sort(key=lambda x: (-x["priority"], x["file_path"], x["start_line"]))
+    # Pick up to 2 meaningful non-boilerplate chunks per distinct source/doc file for broad feature coverage
+    per_file_picked: Dict[str, int] = {}
     selected_map: Dict[str, Dict[str, Any]] = {}
 
-    for item in priority_entries[:10]:
-        key = f"{item['file_path']}:{item['start_line']}"
+    all_entries.sort(key=lambda x: (-x["priority"], x["file_path"], x["start_line"]))
+    for item in all_entries:
+        if item["bucket"] == "boilerplate" or item["chunk_type"] == "import":
+            continue
+        fpath = item["file_path"]
+        if per_file_picked.get(fpath, 0) >= 2:
+            continue
+        key = f"{fpath}:{item['start_line']}"
         selected_map[key] = item
+        per_file_picked[fpath] = per_file_picked.get(fpath, 0) + 1
+        if len(selected_map) >= 18:
+            break
 
     # Supplement with batched semantic ChromaDB retrieval across the 4 viva dimensions
-    if len(priority_entries) > 10:
+    if len(all_entries) > 8:
         try:
             ollama_client = ollama.Client(host=OLLAMA_BASE_URL)
             query_texts = [qtext for _facet, qtext in _VIVA_RETRIEVAL_QUERIES]
@@ -309,16 +341,17 @@ def retrieve_project_context(collection_name: str, max_chars: int = 12000) -> Di
             q_vecs = embed_resp["embeddings"] if isinstance(embed_resp, dict) else embed_resp.embeddings
             res = collection.query(
                 query_embeddings=q_vecs,
-                n_results=min(4, len(ids)),
+                n_results=min(5, len(ids)),
                 include=["documents", "metadatas"],
             )
             for docs_row, metas_row in zip(res.get("documents", []), res.get("metadatas", [])):
                 for doc, meta in zip(docs_row, metas_row):
                     m = meta or {}
                     ctype = m.get("chunk_type", "module")
-                    if ctype == "import" and len(selected_map) > 4:
-                        continue
                     fpath = m.get("file_path", "unknown")
+                    bucket = _classify_viva_bucket(fpath, ctype)
+                    if bucket == "boilerplate" or ctype == "import":
+                        continue
                     sline = m.get("start_line", 1)
                     key = f"{fpath}:{sline}"
                     if key not in selected_map:
@@ -330,19 +363,36 @@ def retrieve_project_context(collection_name: str, max_chars: int = 12000) -> Di
                             "start_line": sline,
                             "end_line": m.get("end_line", 1),
                             "text": doc,
+                            "bucket": bucket,
                         }
         except Exception:
             pass
 
-    sorted_files = sorted(file_set)
+    # Fallback only if project consists solely of boilerplate files
+    if not selected_map:
+        for item in all_entries[:8]:
+            selected_map[f"{item['file_path']}:{item['start_line']}"] = item
+
+    sorted_files = sorted(
+        f for f in file_set
+        if _classify_viva_bucket(f, "module") != "boilerplate"
+    ) or sorted(file_set)
     sorted_langs = sorted(lang_set)
 
     parts = [
-        f"### Indexed Project Files ({len(sorted_files)} files)\n" + "\n".join(f"- {f}" for f in sorted_files[:80]),
+        f"### Indexed Project Files ({len(sorted_files)} source/doc files)\n" + "\n".join(f"- {f}" for f in sorted_files[:60]),
         f"### Detected Languages/Formats\n{', '.join(sorted_langs)}",
-        "### Key Project Materials & Implementation Context",
+        "### Actual Implementation & Feature Details",
     ]
     used_chars = sum(len(p) for p in parts)
+
+    compact_parts = [
+        f"### Key Files ({len(sorted_files)} total)\n" + "\n".join(f"- {f}" for f in sorted_files[:22]),
+        f"### Stack: {', '.join(sorted_langs)}",
+        "### Implementation & Features",
+    ]
+    compact_used = sum(len(p) for p in compact_parts)
+    compact_limit = min(max_chars, 5800)
 
     for item in selected_map.values():
         snippet = (item.get("text") or "").strip()
@@ -352,13 +402,28 @@ def retrieve_project_context(collection_name: str, max_chars: int = 12000) -> Di
             f"\n[{item['file_path']} | {item['chunk_type']}: {item['name']}]\n"
             f"{snippet}\n"
         )
-        if used_chars + len(block) > max_chars:
+        if used_chars + len(block) <= max_chars:
+            parts.append(block)
+            used_chars += len(block)
+
+        compact_snippet = (item.get("text") or "").strip()
+        if len(compact_snippet) > 360:
+            compact_snippet = compact_snippet[:360] + "\n..."
+        compact_block = (
+            f"\n[{item['file_path']} | {item['name']}]\n"
+            f"{compact_snippet}\n"
+        )
+        if compact_used + len(compact_block) <= compact_limit:
+            compact_parts.append(compact_block)
+            compact_used += len(compact_block)
+
+        if used_chars >= max_chars:
             break
-        parts.append(block)
-        used_chars += len(block)
 
     context_text = "\n".join(parts)
-    sufficient = len(sorted_files) >= 1 and len(docs) >= 1
+    compact_context_text = "\n".join(compact_parts)
+    meaningful_count = sum(1 for e in all_entries if e["bucket"] != "boilerplate" and e["chunk_type"] != "import")
+    sufficient = len(sorted_files) >= 1 and (meaningful_count >= 1 or len(docs) >= 2)
 
     return {
         "collection_name": collection_name,
@@ -366,5 +431,7 @@ def retrieve_project_context(collection_name: str, max_chars: int = 12000) -> Di
         "languages": sorted_langs,
         "sufficient_info": sufficient,
         "context_text": context_text,
+        "compact_context_text": compact_context_text,
         "chunk_count": len(ids),
+        "meaningful_chunks": meaningful_count,
     }

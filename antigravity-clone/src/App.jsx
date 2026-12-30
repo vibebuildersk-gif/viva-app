@@ -11,8 +11,14 @@ import {
   pickDirectoryNative,
   readDirectoryChildren,
   buildTreeFromFileList,
-  readFileContent,
+  readFileData,
   collectSourceFilesForIndexing,
+  saveDirectoryHandle,
+  loadDirectoryHandle,
+  clearDirectoryHandle,
+  ensureDirectoryPermission,
+  resolveNodeHandle,
+  rehydrateTreeHandles,
 } from './utils/fileSystem'
 import {
   cloneRepository,
@@ -105,7 +111,31 @@ export default function App() {
 
   const folderInputRef = useRef(null)
   const fileCacheRef = useRef(saved.current?.fileCache || {})
+  const rootHandleRef = useRef(null)
   const recoveryAttemptedRef = useRef(false)
+
+  // Load persisted IndexedDB directory handle after page reload / HMR
+  useEffect(() => {
+    if (!workspaceTree || workspaceTree.isBackendNode) return
+    let cancelled = false
+    const restoreHandle = async () => {
+      const dirHandle = await loadDirectoryHandle()
+      if (cancelled || !dirHandle) return
+      rootHandleRef.current = dirHandle
+      const alreadyGranted = await ensureDirectoryPermission(dirHandle, false)
+      if (!cancelled && alreadyGranted) {
+        const hydrated = await rehydrateTreeHandles(workspaceTree, dirHandle)
+        if (!cancelled) {
+          setWorkspaceTree(hydrated)
+        }
+      }
+    }
+    restoreHandle()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Persist open workspace so refreshes/HMR never close the opened folder
   useEffect(() => {
@@ -238,6 +268,12 @@ export default function App() {
 
   const applyOpenedWorkspace = useCallback(
     (root) => {
+      rootHandleRef.current = root.handle || null
+      if (root.handle) {
+        saveDirectoryHandle(root.handle)
+      } else {
+        clearDirectoryHandle()
+      }
       setWorkspaceTree(root)
       setExpandedMap({ [root.id]: true })
       setActiveView('explorer')
@@ -329,9 +365,22 @@ export default function App() {
         if (node.isBackendNode) {
           const children = await fetchWorkspaceChildren(node.path)
           setWorkspaceTree((prev) => (prev ? attachChildrenToNode(prev, node.id, children) : prev))
-        } else if (node.handle) {
-          const children = await readDirectoryChildren(node.handle, node.path)
-          setWorkspaceTree((prev) => (prev ? attachChildrenToNode(prev, node.id, children) : prev))
+        } else {
+          let dirHandle = node.handle
+          if (!dirHandle && rootHandleRef.current) {
+            const ok = await ensureDirectoryPermission(rootHandleRef.current, true)
+            if (ok) {
+              try {
+                dirHandle = await resolveNodeHandle(rootHandleRef.current, node.path, 'directory')
+              } catch {
+                dirHandle = null
+              }
+            }
+          }
+          if (dirHandle) {
+            const children = await readDirectoryChildren(dirHandle, node.path)
+            setWorkspaceTree((prev) => (prev ? attachChildrenToNode(prev, node.id, children) : prev))
+          }
         }
       }
       setExpandedMap((prev) => ({
@@ -351,24 +400,46 @@ export default function App() {
         return
       }
 
-      let content = ''
+      let fileData = null
+
       if (node.isBackendNode) {
-        content = await fetchWorkspaceFile(node.path)
+        fileData = await fetchWorkspaceFile(node.path)
       } else if (node.handle || node.fileObj) {
-        content = await readFileContent(node)
-      } else if (node.cachedContent !== undefined) {
-        content = node.cachedContent
-      } else if (fileCacheRef.current[node.path] !== undefined) {
-        content = fileCacheRef.current[node.path]
-      } else {
-        content = '// Re-open folder to read uncached file contents after page reload.'
+        fileData = await readFileData(node)
+      } else if (rootHandleRef.current) {
+        const ok = await ensureDirectoryPermission(rootHandleRef.current, true)
+        if (ok) {
+          try {
+            const fileHandle = await resolveNodeHandle(rootHandleRef.current, node.path, 'file')
+            if (fileHandle) {
+              fileData = await readFileData({ ...node, handle: fileHandle })
+            }
+          } catch {
+            fileData = null
+          }
+        }
+      }
+
+      if (!fileData) {
+        if (node.cachedContent !== undefined) {
+          fileData = { kind: 'text', content: node.cachedContent, dataUrl: null, size: null }
+        } else if (fileCacheRef.current[node.path] !== undefined) {
+          fileData = { kind: 'text', content: fileCacheRef.current[node.path], dataUrl: null, size: null }
+        } else {
+          fileData = { kind: 'uncached', content: '', dataUrl: null, size: null }
+        }
+      } else if (fileData.kind === 'text' && typeof fileData.content === 'string') {
+        fileCacheRef.current[node.path] = fileData.content
       }
 
       const newTab = {
         id: node.id,
         name: node.name,
         path: node.path,
-        content,
+        kind: fileData.kind || 'text',
+        content: fileData.content ?? '',
+        dataUrl: fileData.dataUrl || null,
+        size: fileData.size ?? null,
       }
       setOpenTabs((prev) => [...prev, newTab])
       setActiveTabId(newTab.id)
@@ -417,6 +488,8 @@ export default function App() {
     setIndexingState({ loading: false, error: '' })
     setVivaReport(null)
     fileCacheRef.current = {}
+    rootHandleRef.current = null
+    clearDirectoryHandle()
     localStorage.removeItem(WORKSPACE_STORAGE_KEY)
   }, [])
 
@@ -510,6 +583,7 @@ export default function App() {
               activeTabId={activeTabId}
               onSelectTab={setActiveTabId}
               onCloseTab={handleCloseTab}
+              onOpenFolder={handleOpenFolder}
             />
           ) : workspaceTree ? (
             <div className="empty-workspace-pane">
