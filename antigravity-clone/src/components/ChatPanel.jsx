@@ -420,12 +420,12 @@ export default function ChatPanel({
     }
   }
 
-  const handleOpenLastReport = async () => {
+  const handleOpenLastReport = async (tab = 'report') => {
     const lastId = perfHistory?.sessions?.[perfHistory.sessions.length - 1]?.session_id
     if (!lastId || !onSessionReport) return
     try {
       const full = await fetchSessionReport(lastId)
-      onSessionReport(full)
+      onSessionReport(full, tab)
     } catch (err) {
       showNotice(err.message)
     }
@@ -1000,9 +1000,22 @@ export default function ChatPanel({
                 <div className="perf-tracker-card">
                   <div className="perf-tracker-head">
                     <span className="perf-tracker-title">Performance Tracker</span>
-                    <button type="button" className="probe-btn" onClick={handleOpenLastReport}>
-                      Report
-                    </button>
+                    <div className="perf-tracker-actions">
+                      <button
+                        type="button"
+                        className="probe-btn"
+                        onClick={() => handleOpenLastReport('report')}
+                      >
+                        Report
+                      </button>
+                      <button
+                        type="button"
+                        className="probe-btn gap-btn"
+                        onClick={() => handleOpenLastReport('gaps')}
+                      >
+                        Gap Detection
+                      </button>
+                    </div>
                   </div>
                   <div className="perf-tracker-stats">
                     <span>Sessions: <strong>{perfHistory.total_sessions}</strong></span>

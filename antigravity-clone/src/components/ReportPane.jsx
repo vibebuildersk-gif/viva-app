@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { fetchPerformanceHistory } from '../utils/api'
+import { fetchKnowledgeGaps, fetchPerformanceHistory } from '../utils/api'
 import EvaluationBreakdown from './EvaluationBreakdown'
 import './ReportPane.css'
 
@@ -94,6 +94,27 @@ function buildFormalMarkdownReport(sessionReport) {
     })
   }
 
+  const gaps = report.knowledge_gaps?.gaps || []
+  if (gaps.length > 0) {
+    lines.push('## Knowledge-Gap Detection (Counter & Overcome Plan)')
+    gaps.forEach((g) => {
+      lines.push(`### ${g.topic} — ${g.severity} · ${g.gap_type} (${g.score}/10)`)
+      lines.push(`- **Diagnosis:** ${g.diagnosis}`)
+      if (g.how_to_counter?.length) {
+        lines.push('- **How to Counter:**')
+        g.how_to_counter.forEach((step) => lines.push(`  - ${step}`))
+      }
+      if (g.how_to_overcome?.length) {
+        lines.push('- **How to Overcome:**')
+        g.how_to_overcome.forEach((step) => lines.push(`  - ${step}`))
+      }
+      if (g.practice_question) {
+        lines.push(`- **Practice Question:** ${g.practice_question}`)
+      }
+      lines.push('')
+    })
+  }
+
   if (qa_history.length > 0) {
     lines.push('## Question & Answer Transcript')
     qa_history.forEach((q, i) => {
@@ -143,9 +164,24 @@ function DocumentPage({
   )
 }
 
-export default function ReportPane({ sessionReport, onClose, onStartReviva }) {
+export default function ReportPane({
+  sessionReport,
+  activeTab: controlledTab,
+  onChangeTab,
+  onClose,
+  onStartReviva,
+}) {
   const [history, setHistory] = useState(null)
+  const [internalTab, setInternalTab] = useState('report')
+  const [gapData, setGapData] = useState(null)
+  const [gapLoading, setGapLoading] = useState(false)
   const pagesContainerRef = useRef(null)
+
+  const currentTab = controlledTab ?? internalTab
+  const setCurrentTab = (next) => {
+    setInternalTab(next)
+    if (onChangeTab) onChangeTab(next)
+  }
 
   const projectPath = sessionReport?.project_path || ''
   useEffect(() => {
@@ -162,6 +198,30 @@ export default function ReportPane({ sessionReport, onClose, onStartReviva }) {
       active = false
     }
   }, [sessionReport?.session_id, projectPath])
+
+  useEffect(() => {
+    const sid = sessionReport?.session_id
+    if (!sid) return
+    if (sessionReport?.report?.knowledge_gaps) {
+      setGapData(sessionReport.report.knowledge_gaps)
+      return
+    }
+    let active = true
+    setGapLoading(true)
+    fetchKnowledgeGaps(sid)
+      .then((data) => {
+        if (active) setGapData(data)
+      })
+      .catch(() => {
+        if (active) setGapData(null)
+      })
+      .finally(() => {
+        if (active) setGapLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [sessionReport?.session_id, sessionReport?.report?.knowledge_gaps])
 
   const {
     session_id = '',
@@ -200,10 +260,35 @@ export default function ReportPane({ sessionReport, onClose, onStartReviva }) {
   const projectTitle = project_path ? project_path.split(/[\\/]/).filter(Boolean).pop() || project_path : 'Workspace'
   const reportDate = formatReportDate(ended_at)
 
-  // Paginate Strengths & Weaknesses (3 weaknesses per page) and Q&A breakdown (3 per page)
+  const gapList = gapData?.gaps ?? []
+  const totalGapCount = gapData?.total_gaps ?? gapList.length ?? weakConceptsDetail.length
+
+  // Paginate either Formal Report OR Knowledge-Gap Detection view
   const pages = useMemo(() => {
     if (!sessionReport) return []
     const list = []
+
+    if (currentTab === 'gaps') {
+      if (gapList.length > 0) {
+        const gapChunks = chunkArray(gapList, 2)
+        gapChunks.forEach((chunk, idx) => {
+          list.push({
+            type: 'gaps',
+            isFirst: idx === 0,
+            gapChunk: chunk,
+            chunkIndex: idx,
+          })
+        })
+      } else {
+        list.push({
+          type: 'gaps',
+          isFirst: true,
+          gapChunk: [],
+          chunkIndex: 0,
+        })
+      }
+      return list
+    }
 
     // Page 1: Formal Summary, KPI Table, Performance Tracking, 5-Criterion Skill Profile
     list.push({ type: 'overview' })
@@ -231,7 +316,28 @@ export default function ReportPane({ sessionReport, onClose, onStartReviva }) {
     }
 
     // Subsequent pages: Q&A Transcript (3 per page)
-    if (qa_history.length > 0) {
+    const gaps = report.knowledge_gaps?.gaps || []
+  if (gaps.length > 0) {
+    lines.push('## Knowledge-Gap Detection (Counter & Overcome Plan)')
+    gaps.forEach((g) => {
+      lines.push(`### ${g.topic} — ${g.severity} · ${g.gap_type} (${g.score}/10)`)
+      lines.push(`- **Diagnosis:** ${g.diagnosis}`)
+      if (g.how_to_counter?.length) {
+        lines.push('- **How to Counter:**')
+        g.how_to_counter.forEach((step) => lines.push(`  - ${step}`))
+      }
+      if (g.how_to_overcome?.length) {
+        lines.push('- **How to Overcome:**')
+        g.how_to_overcome.forEach((step) => lines.push(`  - ${step}`))
+      }
+      if (g.practice_question) {
+        lines.push(`- **Practice Question:** ${g.practice_question}`)
+      }
+      lines.push('')
+    })
+  }
+
+  if (qa_history.length > 0) {
       const qaChunks = chunkArray(qa_history, 3)
       qaChunks.forEach((chunk, idx) => {
         list.push({
@@ -243,7 +349,7 @@ export default function ReportPane({ sessionReport, onClose, onStartReviva }) {
     }
 
     return list
-  }, [sessionReport, weaknessesAnalysis, qa_history])
+  }, [sessionReport, currentTab, gapList, weaknessesAnalysis, qa_history])
 
   if (!sessionReport) return null
 
@@ -318,6 +424,16 @@ export default function ReportPane({ sessionReport, onClose, onStartReviva }) {
     .doc-badge.good { background: #dcfce7; color: #166534; }
     .doc-badge.mid { background: #fef3c7; color: #92400e; }
     .doc-badge.low { background: #fee2e2; color: #991b1b; }
+    .doc-badge.info { background: #e0f2fe; color: #0369a1; }
+    .doc-badge.neutral { background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; }
+    .doc-gap-badges { display: flex; gap: 5px; flex-wrap: wrap; }
+    .doc-tags-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    .doc-tag { font-size: 10.5px; padding: 2px 8px; border-radius: 4px; font-weight: 500; }
+    .doc-tag.missing { background: #fef3c7; color: #92400e; }
+    .doc-tag.mistake { background: #fee2e2; color: #991b1b; }
+    .doc-tag.crit { background: #ede9fe; color: #5b21b6; }
+    .doc-counter-box { background: #f5f3ff; border: 1px solid #ddd6fe; border-left: 3px solid #6d28d9; border-radius: 5px; padding: 8px 10px; }
+    .doc-counter-title { font-size: 11px; font-weight: 700; color: #5b21b6; margin-bottom: 4px; }
     .doc-overcome { background: #eff6ff; border: 1px solid #bfdbfe; border-left: 3px solid #2563eb; border-radius: 5px; padding: 8px 10px; }
     .doc-overcome-title { font-size: 11px; font-weight: 700; color: #1d4ed8; margin-bottom: 4px; }
     .doc-list { margin: 0; padding-left: 16px; font-size: 11.5px; color: #1e293b; line-height: 1.45; }
@@ -338,10 +454,24 @@ export default function ReportPane({ sessionReport, onClose, onStartReviva }) {
 
   return (
     <div className="report-pane">
-      {/* IDE Tab + Download Actions Toolbar */}
+      {/* IDE Tab + Gap Detection Switcher + Download Actions Toolbar */}
       <div className="report-topbar">
-        <div className="report-tab-active">
-          <span>Formal Report · {projectTitle}</span>
+        <div className="report-topbar-tabs">
+          <button
+            type="button"
+            className={`report-tab-btn ${currentTab === 'report' ? 'active' : ''}`}
+            onClick={() => setCurrentTab('report')}
+          >
+            <span>Formal Report · {projectTitle}</span>
+          </button>
+          <button
+            type="button"
+            className={`report-tab-btn gap-tab ${currentTab === 'gaps' ? 'active' : ''}`}
+            onClick={() => setCurrentTab('gaps')}
+          >
+            <span>Gap Detection</span>
+            {totalGapCount > 0 && <span className="report-tab-count">{totalGapCount}</span>}
+          </button>
           <button className="report-close-btn" onClick={onClose} title="Close Report">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
               <line x1="18" y1="6" x2="6" y2="18" />
@@ -378,6 +508,185 @@ export default function ReportPane({ sessionReport, onClose, onStartReviva }) {
           {pages.map((page, idx) => {
             const pageNumber = idx + 1
             const totalPages = pages.length
+
+            if (page.type === 'gaps') {
+              return (
+                <DocumentPage
+                  key={`gaps-${page.chunkIndex}`}
+                  pageNumber={pageNumber}
+                  totalPages={totalPages}
+                  projectTitle={projectTitle}
+                  sessionId={session_id}
+                  reportDate={reportDate}
+                  modeLabel="Knowledge-Gap Detection"
+                >
+                  {page.isFirst && (
+                    <>
+                      <div className="doc-title-banner">
+                        <div>
+                          <h1 className="doc-title">Knowledge-Gap Detection &amp; Counter Plan</h1>
+                          <p className="doc-subtitle">
+                            Precise identification of weak concepts, root causes, and personalized strategies to counter &amp; overcome each gap.
+                          </p>
+                        </div>
+                        <div className="doc-grade-box">
+                          <span className={`doc-grade-pill ${totalGapCount === 0 ? 'good' : 'low'}`}>
+                            {totalGapCount === 0 ? 'No Gaps Found' : `${totalGapCount} Gap${totalGapCount === 1 ? '' : 's'} Detected`}
+                          </span>
+                          <span className="doc-score-main">{efficiency}% Eff</span>
+                        </div>
+                      </div>
+
+                      <div className="doc-kpi-grid">
+                        <div className="doc-kpi-card">
+                          <span className="doc-kpi-label">Total Gaps</span>
+                          <span className={`doc-kpi-val ${totalGapCount > 0 ? 'low' : 'good'}`}>
+                            {totalGapCount}
+                          </span>
+                        </div>
+                        <div className="doc-kpi-card">
+                          <span className="doc-kpi-label">Critical Severity</span>
+                          <span className="doc-kpi-val low">{gapData?.critical_count ?? 0}</span>
+                        </div>
+                        <div className="doc-kpi-card">
+                          <span className="doc-kpi-label">High / Moderate</span>
+                          <span className="doc-kpi-val">
+                            {(gapData?.high_count ?? 0) + (gapData?.moderate_count ?? 0)}
+                          </span>
+                        </div>
+                        <div className="doc-kpi-card">
+                          <span className="doc-kpi-label">Recurring Gaps</span>
+                          <span className="doc-kpi-val">{gapData?.recurring_count ?? 0}</span>
+                        </div>
+                      </div>
+
+                      {gapData?.weakest_dimensions?.length > 0 && (
+                        <div className="doc-section">
+                          <h2 className="doc-section-title">Weakest Skill Dimensions</h2>
+                          <div className="doc-tags-row">
+                            {gapData.weakest_dimensions.map((d, dIdx) => (
+                              <span key={dIdx} className="doc-tag mistake">
+                                {d.label}: {d.score}/10
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  <div className="doc-section">
+                    <h2 className="doc-section-title">
+                      Detected Knowledge Gaps {page.chunkIndex > 0 ? '(Continued)' : ''}
+                    </h2>
+                    {gapLoading ? (
+                      <p className="doc-muted">Analyzing knowledge gaps across session history…</p>
+                    ) : page.gapChunk.length > 0 ? (
+                      <div className="doc-card-list">
+                        {page.gapChunk.map((g, gIdx) => {
+                          const sevClass =
+                            g.severity === 'Critical' ? 'low' : g.severity === 'High' ? 'mid' : 'info'
+                          return (
+                            <div key={gIdx} className="doc-card weakness">
+                              <div className="doc-card-head">
+                                <span className="doc-card-title">
+                                  {g.topic} <span className="doc-cat">({g.category})</span>
+                                </span>
+                                <div className="doc-gap-badges">
+                                  <span className={`doc-badge ${sevClass}`}>{g.severity}</span>
+                                  <span className="doc-badge neutral">{g.gap_type}</span>
+                                  {g.is_recurring && (
+                                    <span className="doc-badge low">Recurring ({g.occurrences}x)</span>
+                                  )}
+                                  <span className="doc-badge low">{g.score}/10</span>
+                                </div>
+                              </div>
+
+                              <p className="doc-paragraph">{g.diagnosis}</p>
+
+                              {(g.missing_concepts?.length > 0 || g.mistakes?.length > 0 || g.weakest_criteria?.length > 0) && (
+                                <div className="doc-tags-row">
+                                  {g.weakest_criteria?.map((wc, i) => (
+                                    <span key={`wc-${i}`} className="doc-tag crit">
+                                      Low {wc.label}: {wc.score}/10
+                                    </span>
+                                  ))}
+                                  {g.missing_concepts?.map((m, i) => (
+                                    <span key={`m-${i}`} className="doc-tag missing">Missing: {m}</span>
+                                  ))}
+                                  {g.mistakes?.map((mk, i) => (
+                                    <span key={`e-${i}`} className="doc-tag mistake">Mistake: {mk}</span>
+                                  ))}
+                                </div>
+                              )}
+
+                              {g.reference_files?.length > 0 && (
+                                <p className="doc-ref-files">
+                                  <strong>Inspect in your project:</strong> {g.reference_files.join(', ')}
+                                </p>
+                              )}
+
+                              {/* How to Counter This Gap */}
+                              <div className="doc-counter-box">
+                                <div className="doc-counter-title">How to Counter This Gap</div>
+                                <ul className="doc-list">
+                                  {(g.how_to_counter || []).map((step, i) => (
+                                    <li key={i}>{step}</li>
+                                  ))}
+                                </ul>
+                              </div>
+
+                              {/* How to Overcome This Gap */}
+                              <div className="doc-overcome">
+                                <div className="doc-overcome-title">How to Overcome &amp; Practice</div>
+                                <ul className="doc-list">
+                                  {(g.how_to_overcome || []).map((step, i) => (
+                                    <li key={i}>{step}</li>
+                                  ))}
+                                </ul>
+                                {g.practice_question && (
+                                  <p className="doc-practice">
+                                    <strong>Practice Question:</strong> {g.practice_question}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    ) : (
+                      <div className="doc-card strength">
+                        <div className="doc-card-head">
+                          <span className="doc-card-title">All Concepts Mastered</span>
+                          <span className="doc-badge good">&ge; 7.0/10</span>
+                        </div>
+                        <p className="doc-paragraph">
+                          No knowledge gaps were detected in this session. Every evaluated concept met the mastery threshold.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+
+                  {page.isFirst && totalGapCount > 0 && onStartReviva && (
+                    <div className="doc-reviva-callout required">
+                      <div className="doc-reviva-text">
+                        <strong>Ready to Close These Gaps?</strong>
+                        <p>
+                          Launch a targeted Re-Viva covering only these {totalGapCount} weak concept(s) with fresh questions from different angles.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className="doc-reviva-btn no-print"
+                        onClick={() => onStartReviva(session_id, difficulty)}
+                      >
+                        Start Targeted Re-Viva →
+                      </button>
+                    </div>
+                  )}
+                </DocumentPage>
+              )
+            }
 
             if (page.type === 'overview') {
               return (

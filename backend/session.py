@@ -704,6 +704,198 @@ def get_performance_history(project_path: Optional[str] = None) -> Dict[str, Any
     }
 
 
+_CRITERION_DISPLAY = {
+    "technicalCorrectness": "Technical Correctness",
+    "relevance": "Relevance",
+    "conceptualUnderstanding": "Conceptual Understanding",
+    "reasoning": "Reasoning Ability",
+    "completeness": "Completeness",
+}
+
+
+def _build_knowledge_gaps_analysis(
+    weaknesses_analysis: List[Dict[str, Any]],
+    qa_history: List[Dict[str, Any]],
+    prior_history: Dict[str, Any],
+    criterion_averages: Dict[str, float],
+) -> Dict[str, Any]:
+    """
+    Build structured Knowledge-Gap Detection diagnostics combining:
+    - Weak/unanswered concepts from the completed viva
+    - Lowest-scoring 5-criterion rubric dimensions per topic
+    - Cross-session recurrence from prior assessment history
+    - Concrete 'how_to_counter' strategies and 'how_to_overcome' remediation steps
+    """
+    prior_weak_counts: Dict[str, int] = {}
+    for rw in prior_history.get("recurring_weaknesses") or []:
+        t = str(rw.get("topic", "")).strip().lower()
+        if t:
+            prior_weak_counts[t] = int(rw.get("occurrences", 1))
+
+    # Collect per-topic criterion scores from qa_history
+    topic_criteria: Dict[str, Dict[str, float]] = {}
+    for item in qa_history:
+        topic = (item.get("topic") or item.get("symbol_name") or item.get("file_path") or "").strip().lower()
+        crit = item.get("criteria")
+        if not topic or not isinstance(crit, dict):
+            continue
+        bucket = topic_criteria.setdefault(topic, {})
+        for k in CRITERION_KEYS:
+            val = crit.get(k)
+            if isinstance(val, dict) and isinstance(val.get("score"), (int, float)):
+                s = float(val["score"])
+                bucket[k] = min(bucket[k], s) if k in bucket else s
+
+    gaps: List[Dict[str, Any]] = []
+    for w in weaknesses_analysis:
+        topic = w["topic"]
+        key = topic.lower()
+        score = float(w.get("score", 0.0))
+        mistakes = list(w.get("mistakes") or [])
+        missing = list(w.get("missing_concepts") or [])
+        refs = list(w.get("reference_files") or [])
+        crit_scores = topic_criteria.get(key, {})
+
+        prior_occ = prior_weak_counts.get(key, 0)
+        occurrences = prior_occ + 1
+        is_recurring = occurrences > 1
+
+        # Determine root cause / gap type
+        is_unattempted = score == 0.0 and any("not answered" in m.lower() for m in mistakes)
+        if is_unattempted:
+            gap_type = "Unattempted / Skipped"
+        elif mistakes or (crit_scores.get("technicalCorrectness", 10.0) < 5.0):
+            gap_type = "Technical Misconception"
+        elif crit_scores.get("reasoning", 10.0) < 5.5:
+            gap_type = "Missing Design Reasoning"
+        elif crit_scores.get("conceptualUnderstanding", 10.0) < 6.0:
+            gap_type = "Conceptual Understanding Gap"
+        else:
+            gap_type = "Incomplete Coverage"
+
+        if score < 3.0 or (score < 6.0 and is_recurring):
+            severity = "Critical"
+        elif score < 5.0 or is_recurring:
+            severity = "High"
+        else:
+            severity = "Moderate"
+
+        weakest_criteria = [
+            {"key": k, "label": _CRITERION_DISPLAY.get(k, k), "score": round(v, 2)}
+            for k, v in sorted(crit_scores.items(), key=lambda kv: kv[1])
+            if v < 7.0
+        ][:3]
+
+        how_to_counter: List[str] = []
+        if gap_type == "Unattempted / Skipped":
+            how_to_counter.append(
+                f"Never leave {topic} blank—anchor your answer on the user-facing purpose first, then trace its code flow."
+            )
+            if refs:
+                how_to_counter.append(
+                    f"Open {', '.join(refs[:2])} and summarize inputs, core processing, and outputs in 3 clear sentences."
+                )
+        elif gap_type == "Technical Misconception":
+            if mistakes:
+                how_to_counter.append(
+                    f"Correct the specific misconception ({mistakes[0]}) before explaining how {topic} actually works."
+                )
+            how_to_counter.append(
+                f"Verify exact behavior directly in {', '.join(refs[:2]) if refs else 'your source code'} so you do not guess API or library details."
+            )
+        elif gap_type == "Missing Design Reasoning":
+            how_to_counter.append(
+                f"Structure your viva answer as: (1) problem solved by {topic}, (2) one alternative you rejected, and (3) concrete trade-offs."
+            )
+        elif gap_type == "Conceptual Understanding Gap":
+            how_to_counter.append(
+                f"Avoid memorized definitions—explain step-by-step how {topic} interacts with adjacent modules in your project."
+            )
+        else:
+            how_to_counter.append(
+                f"Cover all essential parts when asked about {topic}: {', '.join(missing[:3]) if missing else 'inputs, workflow, edge cases, and rationale'}."
+            )
+
+        if is_recurring:
+            how_to_counter.append(
+                f"This is a recurring gap across {occurrences} sessions—prioritize it first in a targeted Re-Viva before moving on."
+            )
+
+        gaps.append({
+            "topic": topic,
+            "category": w.get("category", "features"),
+            "score": score,
+            "severity": severity,
+            "gap_type": gap_type,
+            "occurrences": occurrences,
+            "is_recurring": is_recurring,
+            "diagnosis": w.get("weakness_analysis", ""),
+            "missing_concepts": missing,
+            "mistakes": mistakes,
+            "weakest_criteria": weakest_criteria,
+            "how_to_counter": how_to_counter[:3],
+            "how_to_overcome": list(w.get("how_to_overcome") or []),
+            "practice_question": w.get("practice_focus", ""),
+            "reference_files": refs,
+        })
+
+    severity_rank = {"Critical": 0, "High": 1, "Moderate": 2}
+    gaps.sort(key=lambda g: (severity_rank.get(g["severity"], 3), g["score"]))
+
+    weakest_dims = [
+        {"key": k, "label": _CRITERION_DISPLAY.get(k, k), "score": v}
+        for k, v in sorted(criterion_averages.items(), key=lambda kv: kv[1])
+        if v < 7.0
+    ]
+
+    return {
+        "total_gaps": len(gaps),
+        "critical_count": sum(1 for g in gaps if g["severity"] == "Critical"),
+        "high_count": sum(1 for g in gaps if g["severity"] == "High"),
+        "moderate_count": sum(1 for g in gaps if g["severity"] == "Moderate"),
+        "recurring_count": sum(1 for g in gaps if g["is_recurring"]),
+        "weakest_dimensions": weakest_dims,
+        "gaps": gaps,
+    }
+
+
+def detect_knowledge_gaps(session_id: str) -> Dict[str, Any]:
+    """
+    Return the Knowledge-Gap Detection payload for an active or saved session,
+    computing it on the fly if the session was saved before gap detection was added.
+    """
+    session = get_session(session_id)
+    report = session.get("report") or {}
+    if isinstance(report.get("knowledge_gaps"), dict):
+        return {
+            "session_id": session_id,
+            "project_path": session.get("project_path", ""),
+            "efficiency_percent": report.get("efficiency_percent", 0.0),
+            "re_viva_required": report.get("re_viva_required", False),
+            "difficulty": report.get("difficulty", "Medium"),
+            **report["knowledge_gaps"],
+        }
+
+    qa_history = session.get("qa_history", [])
+    weak_detail = report.get("weak_concepts_detail")
+    if weak_detail is None:
+        weak_detail = _extract_weak_concepts(qa_history, session.get("viva_questions"))
+    weaknesses = report.get("weaknesses_analysis")
+    if weaknesses is None:
+        weaknesses = _build_weaknesses_with_remediation(weak_detail, qa_history)
+    crit_avgs = report.get("criterion_averages") or _compute_criterion_averages(qa_history)
+    prior_hist = get_performance_history(project_path=session.get("project_path"))
+    gap_payload = _build_knowledge_gaps_analysis(weaknesses, qa_history, prior_hist, crit_avgs)
+    return {
+        "session_id": session_id,
+        "project_path": session.get("project_path", ""),
+        "efficiency_percent": report.get("efficiency_percent", 0.0),
+        "re_viva_required": report.get("re_viva_required", False),
+        "difficulty": report.get("difficulty", "Medium"),
+        **gap_payload,
+    }
+
+
 def end_session(session_id: str, provider_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Finalize a viva session, generate the detailed performance report,
@@ -783,6 +975,13 @@ def end_session(session_id: str, provider_id: Optional[str] = None) -> Dict[str,
         "newly_mastered_concepts": newly_mastered,
     }
 
+    knowledge_gaps = _build_knowledge_gaps_analysis(
+        weaknesses_analysis,
+        qa_history,
+        prior_history,
+        criterion_averages,
+    )
+
     report = {
         "total_questions": configured_total,
         "answered_questions": stats["total_questions"],
@@ -797,6 +996,7 @@ def end_session(session_id: str, provider_id: Optional[str] = None) -> Dict[str,
         "weak_concepts_detail": weak_concepts_detail,
         "strengths_analysis": strengths_analysis,
         "weaknesses_analysis": weaknesses_analysis,
+        "knowledge_gaps": knowledge_gaps,
         "progress_comparison": progress_comparison,
         "difficulty": viva_cfg.get("difficulty", "Medium"),
         "provider_used": viva_cfg.get("provider_used", ""),

@@ -96,6 +96,7 @@ export default function App() {
   const [sessionInfo, setSessionInfo] = useState(() => saved.current?.sessionInfo || null)
   const [indexingState, setIndexingState] = useState({ loading: false, error: '' })
   const [vivaReport, setVivaReport] = useState(null)
+  const [reportTab, setReportTab] = useState('report')
   const [revivaRequest, setRevivaRequest] = useState(null)
 
   // Clone Repository state
@@ -506,6 +507,8 @@ export default function App() {
           {vivaReport ? (
             <ReportPane
               sessionReport={vivaReport}
+              activeTab={reportTab}
+              onChangeTab={setReportTab}
               onClose={() => setVivaReport(null)}
               onStartReviva={(sourceSessionId, difficulty) => {
                 setVivaReport(null)
@@ -542,7 +545,10 @@ export default function App() {
             sessionInfo={sessionInfo}
             indexingState={indexingState}
             revivaRequest={revivaRequest}
-            onSessionReport={(ended) => setVivaReport(ended)}
+            onSessionReport={(ended, tab = 'report') => {
+              setReportTab(tab)
+              setVivaReport(ended)
+            }}
           />
         </div>
       </div>

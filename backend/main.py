@@ -27,7 +27,7 @@ from rag import (
     retrieve,
     stream_llm,
 )
-from session import end_session, get_performance_history, get_session, list_saved_sessions, record_answer, start_reviva_exam, start_session, start_viva_exam
+from session import detect_knowledge_gaps, end_session, get_performance_history, get_session, list_saved_sessions, record_answer, start_reviva_exam, start_session, start_viva_exam
 from viva import evaluate_answer, generate_question, reset_viva_history
 
 # Load environment variables
@@ -629,6 +629,15 @@ def get_session_endpoint(session_id: str):
     """Return current state of an active or saved session."""
     try:
         return get_session(session_id)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.get("/session/{session_id}/gaps")
+def get_session_gaps_endpoint(session_id: str):
+    """Return Knowledge-Gap Detection diagnostics and counter/overcome guidance for a session."""
+    try:
+        return detect_knowledge_gaps(session_id)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
 

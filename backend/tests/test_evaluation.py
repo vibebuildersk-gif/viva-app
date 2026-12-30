@@ -709,6 +709,19 @@ class TestPerformanceTrackingAndFormalReport(unittest.TestCase):
                 self.assertEqual(hist["best_score"], 8.5)
                 self.assertIn("MySQL Choice", hist["mastered_concepts"])
                 self.assertEqual(hist["recurring_weaknesses"], [])
+
+                gaps_resp = client.get(f"/session/{s1}/gaps")
+                self.assertEqual(gaps_resp.status_code, 200)
+                gaps_body = gaps_resp.json()
+                self.assertEqual(gaps_body["total_gaps"], 1)
+                self.assertEqual(gaps_body["high_count"], 1)
+                gap_item = gaps_body["gaps"][0]
+                self.assertEqual(gap_item["topic"], "MySQL Choice")
+                self.assertEqual(gap_item["severity"], "High")
+                self.assertEqual(gap_item["gap_type"], "Technical Misconception")
+                self.assertTrue(len(gap_item["how_to_counter"]) >= 1)
+                self.assertTrue(len(gap_item["how_to_overcome"]) >= 1)
+                self.assertTrue(bool(gap_item["practice_question"]))
         finally:
             _SESSIONS.pop(s1, None)
             _SESSIONS.pop(s2, None)

@@ -1743,3 +1743,20 @@
   color: #8b949e;
   font-weight: 400;
 }
+
+
+.perf-tracker-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.probe-btn.gap-btn {
+  border-color: rgba(240, 160, 32, 0.45);
+  color: #f5b942;
+}
+
+.probe-btn.gap-btn:hover {
+  background: rgba(240, 160, 32, 0.14);
+  color: #ffd175;
+}

@@ -321,6 +321,14 @@ export async function fetchSessionReport(sessionId) {
   return res.json()
 }
 
+export async function fetchKnowledgeGaps(sessionId) {
+  const res = await fetch(`${API_BASE}/session/${encodeURIComponent(sessionId)}/gaps`)
+  if (!res.ok) {
+    throw new Error(`Failed to load knowledge gaps (${res.status})`)
+  }
+  return res.json()
+}
+
 export async function fetchKnowledgeBase({ collectionName, sessionId, projectPath } = {}) {
   const params = new URLSearchParams()
   if (collectionName) params.set('collection_name', collectionName)
